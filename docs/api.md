@@ -40,6 +40,33 @@ server consumes a final [[DOT_NAME:…]] line internally. Scheduled runs cannot 
 
 ## Message images
 
+Authenticated `POST /image-message` saves a client-generated image without invoking Codex
+or changing the chat's Codex thread. The request accepts only these fields.
+
+```text
+{id, requestId, assistantId?, prompt, model?, projectId?, attachments?: [{name, path?, data?}], image: {name, data}}
+```
+
+- `id` is a chat UUID or `"dots"`. The UUID `requestId` identifies the user message and deduplicates retries.
+  Supply a distinct `assistantId` UUID or let the server generate it. ID conflict checks ignore case.
+- Trimmed `prompt` must contain 1–150000 characters. Trimmed `model` (max 180) and `projectId`
+  (max 128) default to empty strings. The model is stored on the assistant message only.
+- `attachments` defaults to `[]`. Up to 12 entries follow /send rules, each with exactly one
+  authorized project-relative `path` or canonical base64 `data`, totaling at most 12 MiB.
+  The separate `image` requires nonempty canonical base64 `data` (up to 12 MiB decoded) and
+  a filename ending in .png, .jpg, .jpeg, .webp or .gif. Image names cannot start with a dot
+  or contain slashes, backslashes, colons, asterisks or control characters. Names are limited
+  to 180 characters and 255 UTF-8 bytes. The JSON body limit is 34 MiB.
+
+Success returns `{ok:true, assistantId}` and broadcasts a completed chat, the user prompt and
+an empty-text assistant message with one image at index 0, in that order. Fetch it via
+`GET /upload?chatId=…&messageId=<assistantId>&index=0`. An identical retry returns the saved
+assistant ID without new files, messages or events, even during a later turn. Changing only
+`assistantId` on retry does not replace the stored reply. After deletion, a retry leaves the
+chat deleted and echoes the supplied assistant ID or generates one if omitted. A busy chat
+returns 409 for a new turn, a cancelled request 410, oversized content 413 and conflicting
+IDs or changed content under an accepted request ID 422.
+
 Message.files remains the ordered string array. Optional media contains image entries
 {index, name, kind:"image", projectId?, path?}. The zero-based index refers to files, including
 non-images. For a project reference use GET /file with its projectId and path. Older messages

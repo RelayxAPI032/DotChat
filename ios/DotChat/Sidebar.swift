@@ -39,6 +39,7 @@ struct Sidebar: View {
             List {
                 if !searchOpen && !archived {
                     quickActions
+                    localItems(store.localImageChats, title:"本机图像对话", symbol:"photo")
                     localItems(store.pendingChats, title:"待发送", symbol:"tray.and.arrow.up")
                     localItems(store.savedDrafts, title:"本机草稿", symbol:"doc.text")
                     VStack { Divider() }.frame(maxWidth:.infinity)
@@ -220,7 +221,8 @@ struct Sidebar: View {
 
     private var quickActions: some View {
         Group {
-            actionRow("图像", symbol: "photo.on.rectangle.angled") {
+            actionRow("图像", symbol: "photo.badge.plus") {
+                endSearch()
                 show(.images)
             }
             actionRow("定时任务", symbol: "clock") {

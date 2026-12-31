@@ -73,9 +73,28 @@ private actor LocalHistory {
         if !current.model.isEmpty { return models.first { $0.id == current.model } }
         return models.first { $0.isDefault == true } ?? (models.count == 1 ? models.first : nil)
     }
-    var presentingReply: Bool { current.busy || flow.activeID != nil }
+    var presentingReply: Bool { current.busy || flow.activeID != nil || generatingImage }
     var requestedInput = 0
-    var requestedPhotos = 0
+    var requestedImageSettings = 0
+    var imageMode = false { didSet { if imageMode != oldValue { saveSoon() } } }
+    var imageConfig = ImageGenConfig.load()
+    private var imageTurns: [String: [ImageTurn]] = [:]
+    @ObservationIgnored private var imageTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var imageUploads: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var imageDrafts = Set<String>()
+    var activeImage: ImageTurn? {
+        guard let last = imageTurns[current.id]?.last, last.generating else { return nil }
+        return last
+    }
+    var generatingImage: Bool { activeImage != nil }
+    var localImageChats: [Chat] {
+        imageTurns.compactMap { id, turns -> Chat? in
+            guard id != "dots", !chats.contains(where: { $0.id == id }), let last = turns.last else { return nil }
+            var chat = last.chat
+            if chat.updated == 0 { chat.title = String(last.user.text.prefix(32)) }
+            return chat
+        }.sorted { $0.title < $1.title }
+    }
     func changeModel(_ id: String) {
         guard id != current.model else { return }
         current.model = id
@@ -161,7 +180,7 @@ private actor LocalHistory {
     @ObservationIgnored private let cache: LocalHistory
     @ObservationIgnored private var generation = 0
     private var loading = false
-    var readyForInput: Bool { !api.token.isEmpty && !current.busy && delivery.pending[current.id] == nil }
+    var readyForInput: Bool { !api.token.isEmpty && !current.busy && !generatingImage && delivery.pending[current.id] == nil }
     @ObservationIgnored private var floor = -1
     @ObservationIgnored private var hasLivePage = false
     @ObservationIgnored private var streamRevision = 0
@@ -209,7 +228,7 @@ private actor LocalHistory {
         var c = current
         c.mode = "read-only"
         if c.updated == 0 { c.status = "idle" }
-        return Composition(chat:c, text:draft, attachments:attachments)
+        return Composition(chat:c, text:imageMode ? "/生图 " + draft : draft, attachments:attachments)
     }
 
     private func saveSoon(immediate: Bool = false) {
@@ -424,7 +443,7 @@ private actor LocalHistory {
                     projects = state.projects
                     if let c = state.chats.first(where:{ $0.id == current.id }) { updateCurrent(c) }
                     else if (current.updated > 0 || current.busy), delivery.pending[current.id] == nil,
-                            current.id != "dots" { openFreshChat() }
+                            current.id != "dots", imageTurns[current.id] == nil { openFreshChat() }
                     chats = state.chats
                 }
                 if chats.contains(where:{ $0.id == current.id }) || current.busy {
@@ -480,6 +499,11 @@ private actor LocalHistory {
         queued = []
     }
     func clearCache() {
+        for task in imageTasks.values { task.cancel() }
+        for task in imageUploads.values { task.cancel() }
+        imageTasks.removeAll()
+        imageUploads.removeAll()
+        imageTurns.removeAll()
         imageCache.clear()
         discarded = true
         saveTask?.cancel()
@@ -490,7 +514,8 @@ private actor LocalHistory {
         Task { await cache.clear() }
     }
     private func persist() {
-        guard !api.token.isEmpty, cached, !loading, !discarded, delivery.pending[current.id] == nil else { return }
+        guard !api.token.isEmpty, cached, !loading, !discarded, delivery.pending[current.id] == nil,
+              imageTurns[current.id] == nil else { return }
         let recent = Recent(models:models, state: Snapshot(projects: projects, chats: chats), current: current,
                             messages: Array(messages.suffix(50)), more: more || messages.count > 50)
         Task { await cache.save(recent) }
@@ -588,6 +613,7 @@ private actor LocalHistory {
     }
 
     private func refresh() async throws {
+        guard !generatingImage else { loading = false; return }
         let stream = streamRevision
         flushDeltas()
         older?.cancel()
@@ -605,7 +631,7 @@ private actor LocalHistory {
             }
         }
         let page: Page = try await api.get("/messages", query: ["id":current.id])
-        guard g == generation, stream == streamRevision, !Task.isCancelled else { return }
+        guard g == generation, stream == streamRevision, !Task.isCancelled, !generatingImage else { return }
         let last = messages.last
         floor = page.seq
         hasLivePage = online && page.seq >= 0
@@ -619,6 +645,7 @@ private actor LocalHistory {
             messages = Array(messages.prefix(index)) + page.messages
         } else { messages = page.messages }
         for user in page.messages where user.role == "user" { delivered(user.id, in: current.id) }
+        mergeImageTurns(serverPage: page)
         overlayPending()
         more = page.more
     }
@@ -643,7 +670,11 @@ private actor LocalHistory {
             error = "项目已变更，原文字与附件已单独保存到本机草稿。"
             return
         }
-        draft = item?.text ?? ""
+        let text = item?.text ?? ""
+        if text.hasPrefix("/生图 ") {
+            imageMode = true
+            draft = String(text.dropFirst(4))
+        } else { draft = text }
         attachments = item?.attachments ?? []
     }
     private func switchTo(_ c: Chat) {
@@ -655,6 +686,8 @@ private actor LocalHistory {
         var draftsChanged = false
         if current.id != c.id {
             let outgoing = composition()
+            if imageMode { imageDrafts.insert(current.id) } else { imageDrafts.remove(current.id) }
+            imageMode = imageDrafts.remove(c.id) != nil
             let saved = delivery.drafts[current.id]
             if outgoing?.text != saved?.text || outgoing?.attachments != saved?.attachments || outgoing?.chat != saved?.chat {
                 delivery.drafts[current.id] = outgoing
@@ -675,6 +708,7 @@ private actor LocalHistory {
         more = cachedPage?.more ?? false
         current = c
         messages = cachedPage?.messages ?? []
+        mergeImageTurns()
         overlayPending()
         if draftsChanged { saveSoon(immediate:true) }
     }
@@ -696,7 +730,7 @@ private actor LocalHistory {
         let selectedChat = chats.first(where:{ $0.id == chat.id }) ?? delivery.pending[chat.id]?.chat
             ?? delivery.drafts[chat.id]?.chat ?? chat
         switchTo(selectedChat)
-        guard !hasLivePage, !api.token.isEmpty, selectedChat.updated > 0 || chat.id == "dots" else { return }
+        guard !generatingImage, !hasLivePage, !api.token.isEmpty, selectedChat.updated > 0 || chat.id == "dots" else { return }
         let selected = generation
         loading = true
         Task {
@@ -736,7 +770,148 @@ private actor LocalHistory {
         saveSoon(immediate:true)
     }
 
+    // A page can be older than the local result. Keep each pair until that
+    // exact assistant UUID and its media are present in a server snapshot.
+    private func mergeImageTurns(serverPage: Page? = nil) {
+        let id = current.id
+        guard let turns = imageTurns[id] else { return }
+        var pending: [ImageTurn] = []
+        for turn in turns {
+            let reply = turn.assistant
+            if !turn.generating, let serverPage,
+               serverPage.messages.contains(where: { $0.id == reply.id && !$0.files.isEmpty }) {
+                for source in PhotoSource.sent(reply, chat: id) { imageCache.releaseLocal(source) }
+                continue
+            }
+            pending.append(turn)
+            if let index = messages.firstIndex(where: { $0.id == reply.id }) {
+                messages[index] = reply
+                if !messages.contains(where: { $0.id == turn.user.id }) { messages.insert(turn.user, at: index) }
+            } else if let index = messages.firstIndex(where: { $0.id == turn.user.id }) {
+                messages.insert(reply, at: index + 1)
+            } else {
+                let index = messages.firstIndex(where: { $0.created > turn.user.created }) ?? messages.endIndex
+                messages.insert(contentsOf: [turn.user, reply], at: index)
+            }
+        }
+        imageTurns[id] = pending.isEmpty ? nil : pending
+    }
+
+    func editImage(_ source: PhotoSource) async throws {
+        guard current.id == source.chat else { throw CancellationError() }
+        let bytes = try await imageCache.original(source, api: api)
+        let file = try await ImageGenService.reference(bytes)
+        try Task.checkCancellation()
+        guard !discarded, current.id == source.chat else { throw CancellationError() }
+        let existing = attachments.contains(where: { $0.data == file.data })
+        if !existing {
+            let count = attachments.reduce(0) { $0 + ($1.data?.utf8.count ?? 0) }
+            guard attachments.count < 12, count + (file.data?.utf8.count ?? 0) <= ImageGenService.maxBytes / 3 * 4 else {
+                throw APIError("附件最多 12 个，总大小不能超过 12 MiB。请移除部分附件。")
+            }
+            attachments.append(file)
+        }
+        imageMode = true
+        requestedInput += 1
+    }
+
+    func generateImage() {
+        guard !discarded, !presentingReply, delivery.pending[current.id] == nil else { return }
+        let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { requestedInput += 1; return }
+        let config = imageConfig
+        guard config.configured else { error = "请先在「我的 → 图像生成」中填写 API 地址和密钥"; return }
+        let files = attachments
+        guard files.allSatisfy({ $0.data != nil && $0.path == nil && MessageMedia.isImage($0.name) }) else {
+            error = "生图只支持本机图片，请移除其他附件，或从相机和照片添加参考图。"
+            return
+        }
+        let chat = current
+        let now = Date()
+        let timestamp = Int64(now.timeIntervalSince1970 * 1000)
+        let user = Message(id: UUID().uuidString, role: "user", text: prompt, created: timestamp,
+                           files: files.map(\.name), media: MessageMedia.images(files, project: chat.projectId))
+        let reply = Message(id: UUID().uuidString, role: "assistant", text: "", created: timestamp + 1, model: config.model)
+        let turn = ImageTurn(chat: chat, user: user, assistant: reply, size: config.size, started: now)
+        imageCache.seed(files, chat: chat.id, message: user.id, project: chat.projectId)
+        imageTurns[chat.id, default: []].append(turn)
+        messages.append(contentsOf: [user, reply])
+        delivery.drafts[chat.id] = nil
+        draft = ""
+        attachments = []
+        imageMode = false
+        saveSoon(immediate: true)
+        imageTasks[chat.id] = Task { [weak self] in
+            do {
+                let image = try await ImageGenService.generate(config: config, prompt: prompt, attachments: files)
+                try Task.checkCancellation()
+                self?.completeImage(turn, image: image, files: files)
+            } catch {
+                let reason = Task.isCancelled ? nil : (error as? APIError)?.message ?? "图像生成失败，请稍后重试。"
+                self?.abandonImage(turn, files: files, reason: reason)
+            }
+        }
+    }
+
+    private func completeImage(_ turn: ImageTurn, image: GeneratedImage, files: [Attachment]) {
+        let id = turn.chat.id
+        let replyID = turn.assistant.id
+        guard !discarded, let index = imageTurns[id]?.firstIndex(where: { $0.assistant.id == replyID }) else { return }
+        imageTasks[id] = nil
+        let name = "生成图像-\(replyID.prefix(8)).\(image.ext)"
+        let media = MessageMedia(index: 0, name: name, kind: "image")
+        let source = PhotoSource(chat: id, message: replyID, media: media)
+        imageCache.seed(image.bytes, for: source)
+        var reply = turn.assistant
+        reply.text = ""
+        reply.files = [name]
+        reply.media = [media]
+        imageTurns[id]?[index].assistant = reply
+        if current.id == id, let row = messages.firstIndex(where: { $0.id == replyID }) {
+            messages[row] = reply
+        } else if let row = recentPages[id]?.messages.firstIndex(where: { $0.id == replyID }) {
+            recentPages[id]?.messages[row] = reply
+        }
+        guard !api.token.isEmpty else { return }
+        imageUploads[replyID] = Task { [weak self, api] in
+            defer { self?.imageUploads[replyID] = nil }
+            let encoded = await ImageGenService.encodeImage(image.bytes)
+            guard !Task.isCancelled else { return }
+            let payload = ImageMessageRequest(id: id, requestId: turn.user.id, assistantId: replyID,
+                prompt: turn.user.text, model: turn.assistant.model ?? "gpt-image-1", projectId: turn.chat.projectId,
+                attachments: files, image: Attachment(name: name, data: encoded))
+            // A failed best-effort upload never changes the locally rendered turn.
+            let ack: Ack? = try? await api.post("/image-message", payload)
+            guard ack?.ok == true, !Task.isCancelled else { return }
+            self?.synchronize()
+        }
+    }
+
+    private func abandonImage(_ turn: ImageTurn, files: [Attachment], reason: String?) {
+        let id = turn.chat.id
+        guard !discarded, imageTurns[id]?.last?.assistant.id == turn.assistant.id else { return }
+        imageTasks[id] = nil
+        imageTurns[id]?.removeLast()
+        if imageTurns[id]?.isEmpty == true { imageTurns[id] = nil }
+        let ids = [turn.user.id, turn.assistant.id]
+        recentPages[id]?.messages.removeAll { ids.contains($0.id) }
+        if current.id == id { messages.removeAll { ids.contains($0.id) } }
+        if current.id == id && draft.isEmpty && attachments.isEmpty {
+            draft = turn.user.text
+            attachments = files
+            imageMode = true
+        } else if current.id != id && delivery.drafts[id] == nil {
+            delivery.drafts[id] = Composition(chat: turn.chat, text: "/生图 " + turn.user.text, attachments: files)
+            imageDrafts.insert(id)
+        } else {
+            storeSeparately(Composition(chat: turn.chat, text: "/生图 " + turn.user.text, attachments: files))
+        }
+        saveSoon(immediate: true)
+        if let reason { error = reason }
+    }
+
     func send() {
+        if imageMode { generateImage(); return }
         guard readyForInput, !discarded, !attachments.isEmpty || draft.contains(where:{ !$0.isWhitespace }) else { return }
         if revoked { error = connectionIssue; return }
         flow.finish()
@@ -894,6 +1069,7 @@ private actor LocalHistory {
         }
     }
     func stop() {
+        if let task = imageTasks[current.id] { task.cancel(); return }
         flow.finish()
         if delivery.pending[current.id] != nil { cancelSend(); return }
         if current.busy {

@@ -10,6 +10,7 @@ struct Composer: View {
     let active: Bool
     let showFiles: () -> Void
     let showProjects: () -> Void
+    let showSettings: () -> Void
     var requestPairing: (() -> Void)? = nil
     var focus: FocusState<Bool>.Binding
     @Binding var systemInteraction: Bool
@@ -17,6 +18,8 @@ struct Composer: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var verticalSize
+    @State private var menuOpen = false
+    @State private var needsConfig = false
     @State private var pickingPhotos = false
     @State private var photos: [PhotosPickerItem] = []
     @State private var pickingFiles = false
@@ -42,18 +45,18 @@ struct Composer: View {
 
     private var available: Int { AttachmentImport.maxCount - store.attachments.count }
     private var canSend: Bool {
-        pending == nil && (store.readyForInput || (store.api.token.isEmpty && requestPairing != nil))
+        pending == nil && (store.readyForInput || (store.api.token.isEmpty && (store.imageMode || requestPairing != nil)))
             && (!store.attachments.isEmpty || store.draft.contains { !$0.isWhitespace })
     }
 
     var body: some View {
         inputBarWithPresentations
-            .onChange(of: store.current.id) { pending = nil; dictation.cancel() }
+            .onChange(of: store.current.id) { menuOpen = false; pending = nil; dictation.cancel() }
             .onChange(of: ObjectIdentifier(store)) { dictation.cancel() }
-            .onChange(of: active) { _, visible in if !visible { dictation.cancel() } }
+            .onChange(of: active) { _, visible in if !visible { menuOpen = false; dictation.cancel() } }
             .onChange(of: reduced) { _, value in dictation.reduced = value }
             .onChange(of: scenePhase) { _, p in
-                if p == .background { dictation.cancel() }
+                if p == .background { menuOpen = false; dictation.cancel() }
                 if p == .active { openingSettings = false }
             }
             .onDisappear {
@@ -68,16 +71,16 @@ struct Composer: View {
     }
 
     private var inputBarWithPresentations: some View {
-        inputBar
+        importControls
         .fullScreenCover(item: $gallery) { ImageLightbox(store: store, selection: $0) }
         .onChange(of: store.attachments.isEmpty) { _, empty in
             if empty { draftIdentity.clear() }
         }
         .onChange(of:interactingWithSystem) { _, value in systemInteraction = value }
-        .onChange(of:store.requestedPhotos) {
-            if available > 0 && pending == nil { pickingPhotos = true }
-            else { store.error = "请先完成当前附件导入，或移除部分附件。" }
-        }
+    }
+
+    private var importControls: some View {
+        commandControls
         .photosPicker(isPresented: $pickingPhotos, selection: $photos,
                       maxSelectionCount: max(1, available), selectionBehavior: .ordered,
                       matching: .images, preferredItemEncoding: .compatible)
@@ -128,55 +131,123 @@ struct Composer: View {
         pending = nil
     }
 
+    private var commandControls: some View {
+        inputBar
+            .onChange(of: focus.wrappedValue) { _, focused in if focused { menuOpen = false } }
+            .onChange(of: store.draft) { _, value in
+                if menuOpen { menuOpen = false }
+                if value.hasPrefix("/生图"), value.dropFirst(3).first?.isWhitespace == true { useImageCommand() }
+            }
+            .sensoryFeedback(.selection, trigger: menuOpen)
+            .alert("尚未配置图像生成", isPresented: $needsConfig) {
+                Button("前往「我的」", action: showSettings)
+                Button("取消", role: .cancel) {}
+            } message: { Text("请先在「我的 → 图像生成」中填写 API 地址和密钥") }
+    }
+
+    private func useImageCommand() {
+        guard store.draft.hasPrefix("/生图") else { return }
+        store.imageMode = true
+        store.draft = String(store.draft.dropFirst(3).drop(while: { $0.isWhitespace }))
+    }
+
+    private var placeholder: String {
+        if store.imageMode { return "描述你想生成的画面…" }
+        return store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex"
+    }
+
+    private var inputField: some View {
+        let centered = !store.imageMode && store.current.id == "dots" && store.draft.isEmpty && !focus.wrappedValue
+        let short = verticalSize == .compact || typeSize.isAccessibilitySize
+        return TextField(placeholder, text: $store.draft, axis: .vertical)
+            .focused(focus)
+            .multilineTextAlignment(centered ? .center : .leading)
+            .textFieldStyle(.plain)
+            .font(.body)
+            .lineLimit(1...(short ? 2 : 6))
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.leading, 1)
+            .disabled(dictation.phase != .idle)
+            .animation(reduced || dictation.phase == .idle ? nil : .snappy(duration: 0.18), value: store.draft)
+    }
+
+    private var imageChip: some View {
+        Button {
+            if store.imageMode { store.imageMode = false }
+            else { useImageCommand() }
+            focus.wrappedValue = true
+        } label: {
+            HStack(spacing: 7) {
+                Label(store.attachments.isEmpty ? "创建图像" : "编辑图像", systemImage: "photo.fill")
+                if store.imageMode { Image(systemName: "xmark").font(.caption.bold()) }
+            }
+            .font(.subheadline.weight(.medium)).foregroundStyle(.blue)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .glassEffect(.regular.tint(.blue.opacity(0.12)), in: .capsule)
+            .frame(minHeight: 44).contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(store.imageMode ? (store.attachments.isEmpty ? "退出创建图像" : "退出编辑图像") : "进入创建图像")
+        .padding(.leading, 9).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var leadingControl: some View {
+        if dictation.phase == .recording || dictation.phase == .transcribing {
+            Image(systemName: "waveform")
+                .font(.title2).foregroundStyle(.tint)
+                .symbolEffect(.variableColor.iterative.dimInactiveLayers, options: .repeating,
+                              isActive: !reduced && dictation.phase == .recording)
+                .frame(width: 44, height: 44)
+                .accessibilityHidden(true)
+        } else {
+            addButton.disabled(dictation.phase != .idle)
+        }
+    }
+
+    private var canSteer: Bool {
+        !store.imageMode && !store.generatingImage && !store.draft.hasPrefix("/生图") &&
+        dictation.phase == .idle && store.current.status == "running" && store.messages.last?.role == "assistant" &&
+        store.deliveryFailure == nil && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty
+    }
+
+    private var inputRow: some View {
+        HStack(alignment: .bottom, spacing: 2) {
+            leadingControl
+            inputField
+            if canSteer {
+                Button("追加指令", systemImage: "arrow.turn.down.right") { store.steer() }
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .disabled(store.steering || pending != nil)
+            }
+            HStack(spacing: 0) {
+                if showingVoice { voiceControls }
+                else {
+                    if !store.presentingReply && store.deliveryFailure == nil { voiceControls }
+                    action.transition(.opacity)
+                }
+            }
+            .animation(reduced ? nil : .spring(duration: 0.2, bounce: 0), value: showingVoice)
+        }
+    }
+
     private var inputBar: some View {
-        GlassEffectContainer(spacing: 6) {
+        let expanded = menuOpen && active
+        let close: @MainActor () -> Void = { menuOpen = false }
+        let makeCard: @MainActor (CGFloat) -> AnyView = { height in AnyView(menuCard(height: height)) }
+        return GlassEffectContainer(spacing: 6) {
             VStack(spacing: 0) {
-                if !store.attachments.isEmpty || pending != nil {
-                    attachments
-                }
-                HStack(alignment: .bottom, spacing: 2) {
-                    if dictation.phase == .recording || dictation.phase == .transcribing {
-                        Image(systemName: "waveform")
-                            .font(.title2).foregroundStyle(.tint)
-                            .symbolEffect(.variableColor.iterative.dimInactiveLayers, options: .repeating,
-                                          isActive: !reduced && dictation.phase == .recording)
-                            .frame(width: 44, height: 44)
-                            .accessibilityHidden(true)
-                    } else {
-                        addMenu.disabled(dictation.phase != .idle)
-                    }
-                    TextField(store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
-                        .focused(focus)
-                        .multilineTextAlignment(store.current.id == "dots" && store.draft.isEmpty && !focus.wrappedValue ? .center : .leading)
-                        .textFieldStyle(.plain)
-                        .font(.body)
-                        .lineLimit(1...((verticalSize == .compact || typeSize.isAccessibilitySize) ? 2 : 6))
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .padding(.leading, 1)
-                        .disabled(dictation.phase != .idle)
-                        .animation(reduced || dictation.phase == .idle ? nil : .snappy(duration: 0.18), value: store.draft)
-                    if dictation.phase == .idle && store.current.status == "running" && store.messages.last?.role == "assistant" &&
-                        store.deliveryFailure == nil && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty {
-                        Button("追加指令",systemImage:"arrow.turn.down.right") { store.steer() }
-                            .labelStyle(.iconOnly).buttonStyle(.plain)
-                            .frame(minWidth:44,minHeight:44)
-                            .disabled(store.steering || pending != nil)
-                    }
-                    HStack(spacing:0) {
-                        if showingVoice { voiceControls }
-                        else {
-                            if !store.presentingReply && store.deliveryFailure == nil {
-                                voiceControls
-                            }
-                            action.transition(.opacity)
-                        }
-                    }
-                    .animation(reduced ? nil : .spring(duration:0.2,bounce:0),value:showingVoice)
-                }
+                if !store.attachments.isEmpty || pending != nil { attachments }
+                if store.imageMode || store.draft == "/生图" { imageChip }
+                inputRow
             }
             .padding(3)
             .glassEffect(.regular, in: .rect(cornerRadius: 26))
+        }
+        .anchorPreference(key: ComposerMenuKey.self, value: .bounds) { anchor in
+            guard expanded else { return nil }
+            return ComposerMenuPresentation(anchor: anchor, dismiss: close, card: makeCard)
         }
         .padding(.horizontal, typeSize.isAccessibilitySize ? 10 : 18)
         .padding(.vertical, 5)
@@ -198,30 +269,70 @@ struct Composer: View {
         let owner: ObjectIdentifier
     }
 
-    private var addMenu: some View {
-        Menu {
-            Section {
-                Button("照片", systemImage: "photo.on.rectangle") { pickingPhotos = true }
-                Button("拍照", systemImage: "camera") { Task { await openCamera() } }
-                Button("选择文件", systemImage: "doc") { pickingFiles = true }
-                if store.current.id != "dots" {
-                    Button("服务器文件", systemImage: "server.rack", action: showFiles)
-                }
-            }
-            .disabled(available <= 0 || pending != nil)
-            if store.current.id != "dots" {
-                Button("选择项目", systemImage: "folder", action: showProjects)
-            }
-        } label: {
-            Label("添加附件或选择项目", systemImage: "plus")
-                .labelStyle(.iconOnly)
+    private var addButton: some View {
+        Button { menuOpen.toggle() } label: {
+            Image(systemName: "plus")
                 .font(.title2.weight(.medium))
-                .frame(width:44,height:44)
+                .rotationEffect(.degrees(menuOpen && !reduced ? 45 : 0))
+                .foregroundStyle(menuOpen ? Color.accentColor : Color.primary)
+                .animation(reduced ? nil : .snappy(duration: 0.24), value: menuOpen)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
-        .menuOrder(.fixed)
-        .buttonStyle(.plain)
-        .tint(.primary)
+        .buttonStyle(PressFeedback())
+        .accessibilityLabel(menuOpen ? "关闭添加菜单" : "添加附件或创建图像")
+        .accessibilityValue(menuOpen ? "已展开" : "已折叠")
+    }
+
+    private func menuCard(height: CGFloat) -> some View {
+        GlassEffectContainer {
+            ViewThatFits(in: .vertical) {
+                menuItems.fixedSize(horizontal: false, vertical: true)
+                ScrollView { menuItems }.scrollBounceBehavior(.basedOnSize).frame(height: height)
+            }
+            .frame(width: typeSize.isAccessibilitySize ? 270 : 240)
+            .glassEffect(.regular, in: .rect(cornerRadius: 28))
+        }
+        .accessibilityAction(.escape) { menuOpen = false }
+    }
+
+    private var menuItems: some View {
+        let blocked = available <= 0 || pending != nil
+        return VStack(spacing: 0) {
+            menuItem("相机", "camera", disabled: blocked) { Task { await openCamera() } }
+            menuItem("照片", "photo.on.rectangle", disabled: blocked) { pickingPhotos = true }
+            menuItem("文件", "paperclip", disabled: blocked) { pickingFiles = true }
+            menuItem("创建图像", "wand.and.stars", selected: store.imageMode) {
+                store.imageMode.toggle()
+                focus.wrappedValue = true
+            }
+            if store.current.id != "dots" {
+                menuItem("服务器文件", "server.rack", disabled: blocked, perform: showFiles)
+                menuItem("选择项目", "folder", perform: showProjects)
+            }
+        }
+        .padding(.vertical, 10).padding(.horizontal, 14)
+    }
+
+    private func menuItem(_ title: String, _ icon: String, disabled: Bool = false, selected: Bool = false,
+                          perform: @escaping () -> Void) -> some View {
+        Button {
+            menuOpen = false
+            perform()
+        } label: {
+            HStack(spacing: 13) {
+                Image(systemName: icon).font(.system(size: 18, weight: .medium))
+                    .frame(width: 36, height: 36).background(Color.primary.opacity(0.08), in: .circle)
+                Text(title).font(.body.weight(.medium)).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if selected { Image(systemName: "checkmark").foregroundStyle(.blue) }
+            }
+            .foregroundStyle(.primary)
+            .frame(minHeight: 52).contentShape(Rectangle())
+        }
+        .buttonStyle(PressFeedback())
+        .disabled(disabled).opacity(disabled ? 0.45 : 1)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder private var voiceControls: some View {
@@ -252,6 +363,22 @@ struct Composer: View {
         }
     }
 
+    private func submit() {
+        menuOpen = false
+        useImageCommand()
+        if store.imageMode {
+            guard store.draft.contains(where: { !$0.isWhitespace }) else { focus.wrappedValue = true; return }
+            guard store.imageConfig.configured else { needsConfig = true; return }
+            focus.wrappedValue = false
+            store.generateImage()
+        } else if store.api.token.isEmpty {
+            requestPairing?()
+        } else {
+            focus.wrappedValue = false
+            store.send()
+        }
+    }
+
     private var action: some View {
         let busy = store.presentingReply
         return Button {
@@ -259,12 +386,7 @@ struct Composer: View {
                 store.cancelSend()
             } else if busy {
                 store.stop()
-            } else if store.api.token.isEmpty {
-                requestPairing?()
-            } else {
-                focus.wrappedValue = false
-                store.send()
-            }
+            } else { submit() }
         } label: {
             Image(systemName: store.deliveryFailure != nil ? "xmark.circle.fill" : busy ? "stop.circle.fill" : "arrow.up.circle.fill")
                 .contentTransition(.symbolEffect(.replace))
@@ -527,6 +649,48 @@ private struct CameraPicker: UIViewControllerRepresentable {
         func imagePickerController(_ picker: UIImagePickerController,
                                    didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
             complete(info[.originalImage] as? UIImage)
+        }
+    }
+}
+
+// Pass the composer's anchor up to the screen, outside the safe-area inset.
+// The card and backdrop have no effect on text field or transcript layout.
+private struct ComposerMenuPresentation {
+    let anchor: Anchor<CGRect>
+    let dismiss: @MainActor () -> Void
+    let card: @MainActor (CGFloat) -> AnyView
+}
+
+private struct ComposerMenuKey: PreferenceKey {
+    static var defaultValue: ComposerMenuPresentation? { nil }
+    static func reduce(value: inout ComposerMenuPresentation?, nextValue: () -> ComposerMenuPresentation?) {
+        value = nextValue() ?? value
+    }
+}
+
+struct ComposerMenuOverlay: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    func body(content: Content) -> some View {
+        content.overlayPreferenceValue(ComposerMenuKey.self) { menu in
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    if let menu {
+                        let frame = proxy[menu.anchor]
+                        let bottom = max(80, frame.minY - 8)
+                        Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+                            .onTapGesture { menu.dismiss() }
+                            .accessibilityHidden(true)
+                        menu.card(bottom - 4)
+                            .transition(reduced ? AnyTransition.opacity : AnyTransition.scale(scale: 0.72, anchor: .bottomLeading).combined(with: .opacity))
+                            .frame(height: bottom, alignment: .bottom)
+                            .offset(x: frame.minX)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .animation(reduced ? .easeOut(duration: 0.14) : .snappy(duration: 0.24), value: menu != nil)
+            }
+            .allowsHitTesting(menu != nil)
         }
     }
 }

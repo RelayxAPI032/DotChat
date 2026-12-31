@@ -1,6 +1,6 @@
 import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,mkdir,realpath,readFile,writeFile,access} from 'node:fs/promises';
+import {mkdtemp,rm,mkdir,realpath,readFile,writeFile,access,truncate} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -381,4 +381,175 @@ test('image metadata and private uploads are scoped to chat, message and index',
  row.files[1]='../0/notes.txt';
  turns.db.put(send.id,row);
  assert.equal((await get(url)).statusCode,404);
+});
+
+const image={name:'生成.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='};
+
+test('image messages persist and broadcast one completed pair with private uploads and no Codex call',async t=>{
+ const {app,headers,post,get,send,runs,turns,project}=await setup(t);
+ const {id,requestId}=send;
+ const assistantId=randomUUID();
+ const prompt='🌙'.repeat(36)+' 蓝色夜空';
+ const attachments=[{name:'note.txt',data:'YQ=='},{name:'参考.jpg',path:'sky.jpg'},image];
+ await writeFile(join(project,'sky.jpg'),'sky');
+ const payload={id,requestId,assistantId,prompt:' '+prompt+' ',model:' image-model ',projectId:'p',attachments,image};
+ assert.equal((await app.inject({method:'POST',url:'/image-message',payload})).statusCode,401);
+ const socket=await app.injectWS('/events',{headers});
+ const frames:{type:string;chatId:string;seq:number;chat?:unknown;message?:unknown}[]=[];
+ socket.on('message',data=>{
+   const frame=JSON.parse(data.toString());
+   if(frame.type!=='ready')frames.push(frame);
+ });
+ try{
+   const response=await post('/image-message',payload);
+   assert.equal(response.statusCode,200);
+   assert.deepEqual(response.json(),{ok:true,assistantId});
+   const header=turns.db.get(id)!;
+   assert.equal(header.title,'🌙'.repeat(36));
+   assert.equal(header.projectId,'p');
+   assert.equal(header.status,'completed');
+   assert.equal(turns.db.thread(id),null);
+   const page=(await get('/messages?id='+id)).json();
+   assert.equal(page.messages.length,2);
+   const [user,assistant]=page.messages;
+   assert.deepEqual([user.id,user.role,user.text],[requestId,'user',prompt]);
+   assert.deepEqual(user.files,attachments.map(a=>a.name));
+   assert.deepEqual(user.media,[
+     {index:1,name:'参考.jpg',kind:'image',projectId:'p',path:'sky.jpg'},
+     {index:2,name:image.name,kind:'image'}
+   ]);
+   assert.deepEqual([assistant.id,assistant.role,assistant.text,assistant.model],[assistantId,'assistant','','image-model']);
+   assert.deepEqual(assistant.files,[image.name]);
+   assert.deepEqual(assistant.media,[{index:0,name:image.name,kind:'image'}]);
+   await t.waitFor(()=>assert.equal(frames.length,3));
+   assert.deepEqual(frames,[
+     {seq:page.seq-2,type:'chat',chatId:id,chat:header},
+     {seq:page.seq-1,type:'message',chatId:id,message:user},
+     {seq:page.seq,type:'message',chatId:id,message:assistant}
+   ]);
+   const upload=(messageId:string,index:number)=>get('/upload?chatId='+id+'&messageId='+messageId+'&index='+index);
+   const file=await upload(assistantId,0);
+   assert.equal(file.statusCode,200);
+   assert.equal(file.headers['content-type'],'image/png');
+   assert.deepEqual(file.rawPayload,Buffer.from(image.data,'base64'));
+   assert.deepEqual((await upload(requestId,2)).rawPayload,file.rawPayload);
+   assert.equal((await upload(requestId,1)).statusCode,404);
+   const replay=await post('/image-message',{...payload,requestId:requestId.toUpperCase()});
+   assert.equal(replay.statusCode,200);
+   assert.deepEqual(replay.json(),response.json());
+   for(const change of [{prompt:'不同'},{id:'dots'},{image:{...image,data:'eA=='}},{attachments:[]},
+     {requestId:randomUUID(),assistantId:assistantId.toUpperCase()}]){
+     assert.equal((await post('/image-message',{...payload,...change})).statusCode,422);
+   }
+   assert.deepEqual((await get('/messages?id='+id)).json(),page);
+   assert.equal(runs.length,0);
+ }finally{socket.terminate()}
+});
+
+test('concurrent image deliveries keep Dot’s name and thread and replay while a later turn is busy',async t=>{
+ const {post,turns,runs,finish}=await setup(t);
+ const id='dots',requestId=randomUUID(),thread=randomUUID();
+ assert.equal((await post('/chat',{id,title:'小云'})).statusCode,200);
+ turns.db.link(id,thread);
+ const payload={id,requestId,prompt:'以后叫你星星',image};
+ const [first,replay]=await Promise.all([post('/image-message',payload),post('/image-message',payload)]);
+ assert.equal(first.statusCode,200);
+ assert.equal(replay.statusCode,200);
+ const rows=turns.db.page(id).messages;
+ assert.equal(rows.length,2);
+ assert.equal(rows[1].model,undefined);
+ assert.deepEqual(first.json(),{ok:true,assistantId:rows[1].id});
+ assert.deepEqual(replay.json(),first.json());
+ assert.equal(turns.db.get(id)?.title,'小云');
+ assert.equal(turns.db.thread(id),thread);
+ assert.equal(runs.length,0);
+ assert.equal((await post('/send',{id,requestId:randomUUID(),text:'继续'})).statusCode,200);
+ const active=turns.active.get(id)!;
+ assert.equal((await post('/image-message',{...payload,requestId:randomUUID()})).statusCode,409);
+ assert.deepEqual((await post('/image-message',payload)).json(),first.json());
+ finish();await active.completion;
+});
+
+test('invalid and cancelled image messages leave no accepted rows or partial files',async t=>{
+ const {post,turns,send,project}=await setup(t);
+ const {id,requestId}=send;
+ const assistantId=randomUUID();
+ const payload={id,requestId,assistantId,prompt:'画一朵云',image,attachments:[image]};
+ for(const change of [{assistantId:requestId.toUpperCase()},{prompt:' '},{image:{...image,name:'../bad.png'}},
+   {image:{...image,name:'file.svg'}},{image:{...image,name:'.hidden.jpg'}},{image:{...image,name:'海'.repeat(84)+'.png'}},
+   {image:{...image,data:''}},{image:{...image,data:'aA'}},{image:{...image,path:'stray'}},
+   {attachments:[{...image,path:'x.png'}]},{attachments:[{...image,data:'!!!'}]},{attachments:Array(13).fill(image)}]){
+   assert.equal((await post('/image-message',{...payload,...change})).statusCode,400);
+ }
+ assert.equal((await post('/image-message',{...payload,projectId:'p',attachments:[image,{name:'x',path:'../x'}]})).statusCode,403);
+ const ref={name:'large.jpg',path:'large.jpg'};
+ await writeFile(join(project,ref.path),'');
+ await truncate(join(project,ref.path),12*1024*1024);
+ assert.equal((await post('/image-message',{...payload,projectId:'p',attachments:[image,ref]})).statusCode,413);
+ assert.equal(turns.db.get(id),undefined);
+ assert.equal(turns.db.receipt(requestId),undefined);
+ for(const key of [requestId,assistantId])await assert.rejects(access(join(turns.dir,'uploads',id,key)));
+ assert.equal((await post('/stop',{id,requestId})).statusCode,200);
+ assert.equal((await post('/image-message',payload)).statusCode,410);
+ assert.equal(turns.db.get(id),undefined);
+});
+
+test('image transaction failure removes both uploads and replay after deletion does not restore them',async t=>{
+ const {post,get,turns,send}=await setup(t);
+ const {id,requestId}=send;
+ const assistantId=randomUUID();
+ const payload={id,requestId,assistantId,prompt:'一朵云',image,attachments:[image]};
+ const root=join(turns.dir,'uploads',id);
+ const put=turns.db.put.bind(turns.db);
+ turns.db.put=(chatId,m)=>{
+   if(m.id===assistantId)throw Error('failed to store reply');
+   put(chatId,m);
+ };
+ try{
+   assert.equal((await post('/image-message',payload)).statusCode,500);
+ }finally{turns.db.put=put}
+ assert.equal(turns.db.get(id),undefined);
+ assert.equal(turns.db.receipt(requestId),undefined);
+ assert.equal(turns.db.hasMessage(requestId),false);
+ assert.equal((await get('/state')).json().seq,0);
+ for(const key of [requestId,assistantId])await assert.rejects(access(join(root,key)));
+ const partial=join(root,assistantId,'0');
+ await mkdir(partial,{recursive:true});
+ await writeFile(join(partial,image.name),'partial');
+ assert.equal((await post('/image-message',payload)).statusCode,200);
+ assert.deepEqual(await readFile(join(partial,image.name)),Buffer.from(image.data,'base64'));
+ assert.equal((await post('/chat',{id,delete:true})).statusCode,200);
+ assert.deepEqual((await post('/image-message',payload)).json(),{ok:true,assistantId});
+ assert.equal(turns.db.get(id),undefined);
+ await assert.rejects(access(root));
+});
+
+test('an in-flight image reserves both IDs and a scoped stop cancels the pair before commit',async t=>{
+ const {post,turns,send,runs}=await setup(t);
+ const {id,requestId}=send;
+ const assistantId=randomUUID();
+ const payload={id,requestId,assistantId,prompt:'海面',image};
+ const stored=barrier(),release=barrier();
+ const store=turns.storeAttachments.bind(turns);
+ turns.storeAttachments=async(...args)=>{
+   const result=await store(...args);
+   if(args[1]===assistantId){
+     stored.resolve();
+     await release.promise;
+   }
+   return result;
+ };
+ const sending=post('/image-message',payload).then(r=>r.statusCode);
+ try{
+   await Promise.race([stored.promise,sending.then(status=>assert.fail('upload ended early with '+status))]);
+   assert.equal((await post('/send',{...send,requestId:randomUUID()})).statusCode,409);
+   assert.equal((await post('/send',{...send,id:randomUUID(),requestId:assistantId.toUpperCase()})).statusCode,422);
+   assert.equal((await post('/stop',{id,requestId:assistantId})).statusCode,422);
+   assert.equal((await post('/stop',{id,requestId})).statusCode,200);
+ }finally{release.resolve()}
+ assert.equal(await sending,410);
+ assert.equal(turns.db.get(id),undefined);
+ assert.equal(turns.busy(id),false);
+ assert.equal(runs.length,0);
+ await assert.rejects(access(join(turns.dir,'uploads',id,assistantId)));
 });

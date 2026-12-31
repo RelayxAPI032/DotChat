@@ -1,4 +1,5 @@
 import ImageIO
+import Photos
 import SwiftUI
 import UIKit
 
@@ -25,6 +26,8 @@ struct PhotoSelection: Identifiable {
 
 @MainActor final class MessageImageCache {
     private let originals = NSCache<NSString, NSData>()
+    // A result with no server copy must survive ordinary NSCache eviction.
+    private var localImages: [String: Data] = [:]
     private var seeds: [String: Task<Data?, Never>] = [:]
     private var generation = UUID()
     private let thumbnails = NSCache<NSString, UIImage>()
@@ -38,14 +41,31 @@ struct PhotoSelection: Identifiable {
         generation = UUID()
         for task in seeds.values { task.cancel() }
         seeds.removeAll()
+        localImages.removeAll()
         originals.removeAllObjects()
         thumbnails.removeAllObjects()
     }
 
     func seed(_ body: Outgoing) {
-        for media in MessageMedia.images(body.attachments, project: body.projectId) {
-            guard let data = body.attachments[media.index].data else { continue }
-            let source = PhotoSource(chat: body.id, message: body.requestId, media: media)
+        seed(body.attachments, chat: body.id, message: body.requestId, project: body.projectId)
+    }
+
+    func seed(_ bytes: Data, for source: PhotoSource) {
+        localImages[source.id] = bytes
+        originals.setObject(bytes as NSData, forKey: source.id as NSString, cost: bytes.count)
+    }
+
+    func releaseLocal(_ source: PhotoSource) { localImages[source.id] = nil }
+
+    func localImage(_ source: PhotoSource) -> UIImage? {
+        guard let bytes = localImages[source.id] else { return nil }
+        return UIImage(data: bytes)
+    }
+
+    func seed(_ files: [Attachment], chat: String, message: String, project: String) {
+        for media in MessageMedia.images(files, project: project) {
+            guard let data = files[media.index].data else { continue }
+            let source = PhotoSource(chat: chat, message: message, media: media)
             let key = source.id
             let task = Task.detached(priority: .userInitiated) { Data(base64Encoded: data) }
             seeds[key] = task
@@ -58,8 +78,9 @@ struct PhotoSelection: Identifiable {
         }
     }
 
-    private func original(_ source: PhotoSource, api: API) async throws -> Data {
+    func original(_ source: PhotoSource, api: API) async throws -> Data {
         let key = source.id as NSString
+        if let local = localImages[source.id] { return local }
         if let bytes = originals.object(forKey: key) { return bytes as Data }
         let revision = generation
         let data: Data
@@ -153,6 +174,10 @@ struct ImageLightbox: View {
     let selection: PhotoSelection
     @State private var current: String
     @State private var shared: UIImage?
+    @State private var saving = false
+    @State private var savedID: String?
+    @State private var saveError: String?
+    @State private var focusAfterEdit = false
     @Environment(\.dismiss) private var dismiss
 
     init(store: Store, selection: PhotoSelection) {
@@ -184,6 +209,7 @@ struct ImageLightbox: View {
                     }
                     Spacer()
                     if let shared {
+                        saveButton
                         let image = Image(uiImage: shared)
                         ShareLink(item: image, preview: SharePreview("图片", image: image)) {
                             Label("分享", systemImage: "square.and.arrow.up")
@@ -194,7 +220,89 @@ struct ImageLightbox: View {
                 .padding(.horizontal, 16).padding(.top, 8)
             }
         }
+        .overlay(alignment: .bottom) { editBar }
         .environment(\.colorScheme, .dark)
+        .sensoryFeedback(.success, trigger: savedID) { _, id in id != nil }
+        .alert("无法保存图片", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(saveError ?? "") }
+        .onDisappear { if focusAfterEdit { store.requestedInput += 1 } }
+    }
+
+    @ViewBuilder private var editBar: some View {
+        if shared != nil, let source = selection.photos.first(where: { $0.id == current }) {
+            GlassEffectContainer {
+                EditImageButton(store: store, source: source) {
+                    focusAfterEdit = true
+                    dismiss()
+                }
+                .buttonStyle(.glass).controlSize(.large)
+            }.padding(.bottom, 14)
+        }
+    }
+
+    private var saveButton: some View {
+        Button {
+            guard let source = selection.photos.first(where: { $0.id == current }) else { return }
+            saving = true
+            Task {
+                defer { saving = false }
+                do {
+                    let bytes = try await store.imageCache.original(source, api: store.api)
+                    try await Self.savePhoto(bytes)
+                    savedID = source.id
+                    try? await Task.sleep(for: .seconds(1.5))
+                    savedID = nil
+                } catch {
+                    saveError = (error as? APIError)?.message ?? "请检查相册权限与可用存储空间后重试。"
+                }
+            }
+        } label: {
+            if saving && savedID == nil { ProgressView().controlSize(.small) }
+            else { Image(systemName: savedID == current ? "checkmark" : "arrow.down.to.line") }
+        }
+        .disabled(saving)
+        .accessibilityLabel(savedID == current ? "已保存" : "保存到相册")
+    }
+
+    nonisolated private static func savePhoto(_ data: Data) async throws {
+        let access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard access == .authorized || access == .limited else { throw APIError("请在系统设置中允许 DotChat 向相册添加照片。") }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+        }
+    }
+}
+
+struct EditImageButton: View {
+    let store: Store
+    let source: PhotoSource
+    let finish: () -> Void
+    @State private var preparing = false
+    @State private var failure: String?
+
+    var body: some View {
+        Button {
+            preparing = true
+            Task {
+                defer { preparing = false }
+                do {
+                    try await store.editImage(source)
+                    finish()
+                } catch is CancellationError {
+                } catch {
+                    failure = (error as? APIError)?.message ?? "无法载入参考图，请重试。"
+                }
+            }
+        } label: {
+            if preparing { ProgressView() }
+            else { Label("编辑", systemImage: "wand.and.stars") }
+        }
+        .buttonBorderShape(.capsule)
+        .disabled(preparing)
+        .alert("无法编辑图片", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(failure ?? "") }
     }
 }
 

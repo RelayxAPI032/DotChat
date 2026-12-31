@@ -44,12 +44,15 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>将语音转换为可编辑的草稿，必要时由 Apple 在线识别。确认发送后才提交文字。</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>用于选择要发给 Codex 的照片。</string>
+    <string>用于选择聊天附件或生成图像的参考照片。</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>用于将生成的图片保存到你的相册。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>允许 DotChat 连接你指定的局域网服务器，以同步对话和项目文件。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
-        <key>NSAllowsLocalNetworking</key>
+        <!-- User-configured image relays may use HTTP. Device pairing and chat still enforce HTTPS in API.origin. -->
+        <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>
 </dict>

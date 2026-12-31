@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, writeFile, stat, realpath, rm } from 'node:fs/promises';
+import { mkdir, writeFile, stat, realpath, rm, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { chat, message, Database, type Chat, type Message } from './database.js';
@@ -8,16 +8,25 @@ import { resolveFile, type Project } from './files.js';
 import type { CodexEngine, RunInput, EngineEvent } from './types.js';
 
 export const idSchema = z.union([z.uuid(), z.literal('dots')]);
+export const attachmentSchema = z.object({
+  name:z.string().min(1).max(180).regex(/^[^\\/:*\x00-\x1f]+$/).refine(n=>n!=='.'&&n!=='..'&&Buffer.byteLength(n)<=255),
+  path:z.string().min(1).optional(),data:z.string().optional()
+});
 const sendSchema = z.object({
   id:idSchema, requestId:z.uuid(), text:z.string().max(150000).default(''),
   projectId:z.string().max(128).default(''), model:z.string().max(180).default(''),
   effort:z.string().max(32).default(''), mode:z.enum(['read-only','workspace-write']).default('read-only'),
-  attachments:z.array(z.object({
-    name:z.string().min(1).max(180).regex(/^[^\\/:*\x00-\x1f]+$/).refine(n=>n!=='.'&&n!=='..'&&Buffer.byteLength(n)<=255),
-    path:z.string().min(1).optional(),data:z.string().optional()
-  })).max(12).default([])
+  attachments:z.array(attachmentSchema).max(12).default([])
 });
 type Send = z.infer<typeof sendSchema>;
+const maxAttachmentBytes=12*1024*1024;
+export function attachedMessage(role:string,text:string,id:string,attachments:Send['attachments'],projectId='') {
+  const m=message(role,text,id);
+  m.files=attachments.map(a=>a.name);
+  m.media=attachments.flatMap((a,index)=>/\.(png|jpe?g|gif|webp|heic|heif)$/i.test(a.path??a.name)
+    ? [{index,name:a.name,kind:'image' as const,...(a.path?{projectId,path:a.path}:{})}] : []);
+  return m;
+}
 function fingerprint(s:Send) {
   // Fixed field order, independent of Swift's JSON key order. Keep only the
   // digest in the receipt so deleting a chat doesn't retain text or uploads.
@@ -32,10 +41,11 @@ export function fail(statusCode:number, reason:string):never {
   throw Object.assign(Error(reason),{statusCode});
 }
 type Active = { c:Chat; m:Message; runId:string; completion?:Promise<void>; flush:()=>void };
-type Acceptance = {completion?:Promise<void>};
+type Acceptance = {completion?:Promise<void>;assistantId?:string};
+type Submission = Pick<Send,'id'|'requestId'|'projectId'> & {mode?:Send['mode'];assistantId?:string};
 export class Turns {
   active = new Map<string,Active>();
-  private preparing = new Map<string,{projectId:string;requestId:string;fingerprint:string;accepted:Promise<Acceptance>}>();
+  private preparing = new Map<string,{projectId:string;requestId:string;assistantId?:string;fingerprint:string;accepted:Promise<Acceptance>}>();
   dots:Dots;
   closed=false;
   constructor(readonly dir:string,readonly db:Database,readonly engine:CodexEngine,
@@ -69,18 +79,38 @@ export class Turns {
         return;
       }
       const pending=[...this.preparing].find(([,entry])=>entry.requestId===key);
-      if((pending && pending[0]!==id)||this.db.hasMessage(key))fail(422,'请求标识已使用');
+      if((pending && pending[0]!==id)||this.db.hasMessage(key)||
+        [...this.preparing.values()].some(item=>item.assistantId===key))fail(422,'请求标识已使用');
       this.db.claim(requestId,id,null);
     });
     if(run?.runId.toLowerCase()===key)await this.engine.interrupt(run.runId);
   }
-  async prepare(s:Send,project?:Project):Promise<RunInput> {
-    const cwd=project?.root??join(this.dir,'work',s.id);
-    if(!project) await mkdir(cwd,{recursive:true,mode:0o700});
-    if(project && await realpath(cwd).catch(()=>undefined)!==cwd) fail(403,'项目目录已更改或不可访问');
+  // Only call after reserving the IDs. A crash before the SQLite commit can
+  // leave partial uploads behind, which a retry must be able to replace.
+  async withUploads<T>(id:string,messageIds:string[],commit:()=>Promise<T>):Promise<T> {
+    if(!messageIds.length)return commit();
+    const uploads=join(this.dir,'uploads'),root=join(uploads,id);
+    for(const dir of [uploads,root]){
+      await mkdir(dir,{recursive:true,mode:0o700});
+      if(await realpath(dir)!==dir)fail(403,'上传目录无效');
+    }
+    const folders=messageIds.map(key=>join(root,key));
+    const clear=async()=>{
+      for(const folder of folders)await rm(folder,{recursive:true,force:true});
+    };
+    await clear();
+    try { return await commit(); }
+    catch(error) {
+      await clear();
+      await rmdir(root).catch(()=>{}); // Keep other messages' uploads.
+      throw error;
+    }
+  }
+  async storeAttachments(id:string,messageId:string,attachments:Send['attachments'],project?:Project) {
+    if(project && await realpath(project.root).catch(()=>undefined)!==project.root) fail(403,'项目目录已更改或不可访问');
     let total=0;
     const images:string[]=[], refs:string[]=[];
-    for(const [index,a] of s.attachments.entries()){
+    for(const [index,a] of attachments.entries()){
       if((a.path==null)===(a.data==null)) fail(400,'附件内容无效');
       let file:string;
       if(a.path){
@@ -88,6 +118,7 @@ export class Turns {
         try {
           file=await resolveFile(project,a.path);
           total+=(await stat(file)).size;
+          if(total>maxAttachmentBytes) fail(413,'附件合计超过 12 MiB');
         } catch(error) {
           switch((error as NodeJS.ErrnoException)?.code) {
             case 'ENOENT':fail(404,'服务器附件已移走，请重新选择');
@@ -97,18 +128,25 @@ export class Turns {
           }
         }
       }else{
+        if(a.data!.length>maxAttachmentBytes*4/3)fail(413,'附件合计超过 12 MiB');
         const bytes=Buffer.from(a.data!,'base64');
         if(bytes.toString('base64')!==a.data) fail(400,'附件编码错误');
         total+=bytes.length;
-        const folder=join(this.dir,'uploads',s.id,s.requestId,String(index));
+        if(total>maxAttachmentBytes) fail(413,'附件合计超过 12 MiB');
+        const folder=join(this.dir,'uploads',id,messageId,String(index));
         await mkdir(folder,{recursive:true,mode:0o700});
         file=join(folder,a.name);
-        if(total<=12*1024*1024) await writeFile(file,bytes,{mode:0o600,flag:'wx'});
+        await writeFile(file,bytes,{mode:0o600,flag:'wx'});
       }
-      if(total>12*1024*1024) fail(413,'附件合计超过 12 MiB');
       if(/\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file)) images.push(file);
       else refs.push(file);
     }
+    return {images,refs};
+  }
+  async prepare(s:Send,project?:Project):Promise<RunInput> {
+    const cwd=project?.root??join(this.dir,'work',s.id);
+    if(!project) await mkdir(cwd,{recursive:true,mode:0o700});
+    const {images,refs}=await this.storeAttachments(s.id,s.requestId,s.attachments,project);
     let prompt=(s.text.trim()||'请查看附件')+(refs.length?'\n\n附件路径：'+JSON.stringify(refs):'');
     // A text-only branch never reuses a live thread or repeats an old tool call.
     if(s.id!=='dots'&&!this.db.thread(s.id)&&this.db.get(s.id)?.projectId===s.projectId){
@@ -123,54 +161,55 @@ export class Turns {
   }
   async submit(body:unknown,scheduled=false) {
     const s=sendSchema.parse(body);
-    if(this.closed) fail(503,'服务正在关闭');
     if(!s.text.trim()&&!s.attachments.length) fail(400,'请输入消息');
-    const key=s.requestId.toLowerCase();
     const digest=fingerprint(s);
+    const result=await this.reserve(s,digest,project=>this.accept(s,digest,scheduled,project));
+    if(scheduled)await result.completion;
+  }
+  // Reserve both message IDs before any upload. An identical in-flight request
+  // waits for the first commit, including when the server chose the reply ID.
+  async reserve(s:Submission,digest:string,accept:(project?:Project)=>Promise<Acceptance>):Promise<Acceptance> {
+    if(this.closed) fail(503,'服务正在关闭');
+    const key=s.requestId.toLowerCase(), assistantKey=s.assistantId?.toLowerCase();
     const known=this.db.receipt(key);
     if(known){
-      if(known.chat!==s.id || (known.fingerprint!=null && known.fingerprint!==digest))
-        fail(422,'请求标识已用于其他消息');
+      if(known.chat!==s.id)fail(422,'请求标识已用于其他消息');
       if(known.cancelled)fail(410,'此消息已取消');
-      return;
+      // Legacy digest-free receipts can only represent a /send acceptance.
+      if(known.fingerprint!==digest && (known.fingerprint!=null || assistantKey))fail(422,'请求标识已用于其他消息');
+      return {};
     }
     if(this.db.hasMessage(key))fail(422,'请求标识已使用');
     for(const [chatId,item] of this.preparing) {
+      if(item.assistantId===key)fail(422,'请求标识已使用');
       if(item.requestId!==key)continue;
       if(chatId!==s.id || item.fingerprint!==digest)fail(422,'请求标识已用于其他消息');
-      await item.accepted;
-      return;
+      return item.accepted;
     }
+    if(assistantKey && (this.db.hasMessage(assistantKey)||this.db.receipt(assistantKey)||
+      [...this.preparing.values()].some(item=>item.requestId===assistantKey||item.assistantId===assistantKey)))
+      fail(422,'回复标识已使用');
     if(this.busy(s.id)) fail(409,'会话正在执行，请稍后再试');
     const project=this.project(s.projectId);
     if(s.mode==='workspace-write'&&!project?.writable) fail(403,'此目录只读');
     if(this.active.size+this.preparing.size>=6) fail(429,'并行任务已满');
-    if(project && ([...this.active.values()].some(x=>x.c.projectId===project.id&&(s.mode==='workspace-write'||x.c.mode==='workspace-write'))||
+    if(s.mode && project && ([...this.active.values()].some(x=>x.c.projectId===project.id&&(s.mode==='workspace-write'||x.c.mode==='workspace-write'))||
       [...this.preparing.values()].some(x=>x.projectId===project.id))) fail(409,'项目正在使用，请稍后重试');
-    const accepted=this.accept(s,digest,scheduled,project);
-    this.preparing.set(s.id,{projectId:s.projectId,requestId:key,fingerprint:digest,accepted});
-    let result:Acceptance;
-    try { result=await accepted; }
+    const accepted=accept(project);
+    this.preparing.set(s.id,{projectId:s.projectId,requestId:key,assistantId:assistantKey,fingerprint:digest,accepted});
+    try { return await accepted; }
     finally { this.preparing.delete(s.id); }
-    if(scheduled)await result.completion;
   }
   private async accept(s:Send,digest:string,scheduled:boolean,project?:Project):Promise<Acceptance> {
     const c=this.db.get(s.id)??chat(s.id,Array.from(s.text.trim()||s.attachments[0]?.name||'新对话').slice(0,36).join(''));
     const changed=c.projectId!==s.projectId;
-    let committed=false;
-    const uploads=s.attachments.some(a=>a.data!=null) ? join(this.dir,'uploads',s.id,s.requestId) : undefined;
-    try{
-      // Only a new, exclusively reserved request reaches this point. A crash
-      // before the SQLite commit may have left a partial upload at this UUID.
-      if(uploads)await rm(uploads,{recursive:true,force:true});
+    const uploads=s.attachments.some(a=>a.data!=null) ? [s.requestId] : [];
+    const {input,user,m,rename}=await this.withUploads(s.id,uploads,async()=>{
       const input=await this.prepare(s,project);
       if(this.closed) fail(503,'服务正在关闭');
       if(this.db.receipt(s.requestId)?.cancelled)fail(410,'此消息已取消');
       if(changed) input.threadId=undefined;
-      const user=message('user',s.text,s.requestId);
-      user.files=s.attachments.map(a=>a.name);
-      user.media=s.attachments.flatMap((a,index)=>/\.(png|jpe?g|gif|webp|heic|heif)$/i.test(a.path??a.name)
-        ? [{index,name:a.name,kind:'image' as const,...(a.path?{projectId:s.projectId,path:a.path}:{})}] : []);
+      const user=attachedMessage('user',s.text,s.requestId,s.attachments,s.projectId);
       const m=message('assistant','');
       if(s.model)m.model=s.model;
       if(c.id==='dots')c.title=this.dots.name;
@@ -190,19 +229,16 @@ export class Turns {
         this.db.put(c.id,user);
         this.db.put(c.id,m);
       });
-      committed=true;
-      this.push({type:'chat',chatId:c.id,chat:c});
-      for(const msg of [user,m])this.push({type:'message',chatId:c.id,message:msg});
-      if(rename||m.proposal)return {};
-      const a:Active={c,m,runId:input.id,flush:()=>{}};
-      this.active.set(c.id,a);
-      a.completion=this.execute(a,input,s.text,scheduled);
-      void a.completion.catch(()=>{}); // terminal error is persisted for the client
-      return {completion:a.completion};
-    }catch(error){
-      if(!committed && uploads)await rm(uploads,{recursive:true,force:true});
-      throw error;
-    }
+      return {input,user,m,rename};
+    });
+    this.push({type:'chat',chatId:c.id,chat:c});
+    for(const msg of [user,m])this.push({type:'message',chatId:c.id,message:msg});
+    if(rename||m.proposal)return {};
+    const a:Active={c,m,runId:input.id,flush:()=>{}};
+    this.active.set(c.id,a);
+    a.completion=this.execute(a,input,s.text,scheduled);
+    void a.completion.catch(()=>{}); // terminal error is persisted for the client
+    return {completion:a.completion};
   }
   header(c:Chat) {
     c.updated=Date.now();

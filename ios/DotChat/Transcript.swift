@@ -88,7 +88,7 @@ private struct MessageHistory: View {
             browsingHistory = gap > 16 && contentOverflows
         }
         .onChange(of:store.messages.last?.id) {
-            if store.messages.last?.role == "user" {
+            if store.messages.last?.role == "user" || store.generatingImage {
                 browsingHistory = false
                 if contentOverflows { goToLatest() }
             }
@@ -207,6 +207,14 @@ private struct TranscriptRow: View {
         }
     }
 
+    private var imagePrompt: Bool {
+        if store.activeImage?.user.id == message.id { return true }
+        guard let index = store.messages.firstIndex(where: { $0.id == message.id }),
+              index + 1 < store.messages.count else { return false }
+        let next = store.messages[index + 1]
+        return next.role == "assistant" && !PhotoSource.sent(next, chat: store.current.id).isEmpty
+    }
+
     private var outgoing: some View {
         let photos = PhotoSource.sent(message, chat: store.current.id)
         let indices = Set(photos.map { $0.media.index })
@@ -232,6 +240,10 @@ private struct TranscriptRow: View {
 
     private func outgoingText(_ indices: [Int]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            if imagePrompt {
+                Label(message.files.isEmpty ? "创建图像" : "编辑图像", systemImage: "photo.fill")
+                    .font(.caption.weight(.semibold))
+            }
             ForEach(indices, id: \.self) { index in
                 Label {
                     Text(verbatim: message.files[index])
@@ -266,14 +278,29 @@ private struct TranscriptRow: View {
                 Button(message.files.isEmpty ? "重新发送" : "仅重发文字", systemImage: "arrow.clockwise") {
                     prepare(message, send: true)
                 }
-                .disabled(store.current.busy)
+                .disabled(store.presentingReply)
             }
         }
         .padding(.leading, typeSize.isAccessibilitySize ? 0 : 44)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    private var reply: some View {
+    @ViewBuilder private var reply: some View {
+        let photos = PhotoSource.sent(message, chat: store.current.id)
+        if let active = store.activeImage, active.assistant.id == message.id {
+            ImageGenProgressCard(started: active.started, size: active.size, complete: false)
+        } else if message.role == "assistant" && !photos.isEmpty {
+            ForEach(photos) { photo in
+                GeneratedImageCard(store: store, source: photo) {
+                    onOpenPhoto(PhotoSelection(photos: photos, id: photo.id))
+                }
+            }
+        } else {
+            textReply
+        }
+    }
+
+    private var textReply: some View {
         VStack(alignment:.leading,spacing:5) {
             if !message.tools.isEmpty { ToolDetails(tools:message.tools) }
             if !visibleText.isEmpty {
@@ -322,7 +349,11 @@ private struct TranscriptRow: View {
         store.draft = pendingText
         // History only contains display names. Never attach unrelated draft files.
         store.attachments = []
-        if sendImmediately { store.send() } else { store.requestedInput += 1 }
+        store.imageMode = message.role == "user" && imagePrompt
+        if store.imageMode {
+            if sendImmediately && store.imageConfig.configured { store.generateImage() }
+            else { store.requestedInput += 1 }
+        } else if sendImmediately { store.send() } else { store.requestedInput += 1 }
     }
 }
 
@@ -460,6 +491,175 @@ private struct DiffSheet: View {
         case "+": return .green.opacity(0.13)
         case "-": return .red.opacity(0.13)
         default: return .clear
+        }
+    }
+}
+
+struct ImageGenProgressCard: View {
+    let started: Date
+    let size: String
+    let complete: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.displayScale) private var displayScale
+
+    private var ratio: CGFloat {
+        switch size {
+        case "1536x1024": 1.5
+        case "1024x1536": 2.0 / 3.0
+        default: 1
+        }
+    }
+    private func phase(_ progress: Int) -> String {
+        switch progress {
+        case ..<25: "正在勾勒草图"
+        case ..<50: "正在生成初稿"
+        case ..<75: "正在构建场景"
+        case ..<92: "完善细节"
+        case ..<100: "即将完成"
+        default: "已完成"
+        }
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: reduced ? 1 : 1.0 / 30, paused: complete)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(started))
+            let progress = complete ? 100 : Int((96 - 88 * exp(-elapsed / 32)).rounded())
+            VStack(alignment: .leading, spacing: 10) {
+                Text(phase(progress)).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    .opacity(reduced || complete ? 1 : 0.85 + 0.15 * cos(elapsed * 3))
+                surface(elapsed: elapsed, progress: progress)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(phase(progress))
+            .accessibilityValue("预计进度 \(progress)%")
+        }
+    }
+
+    private func surface(elapsed: Double, progress: Int) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let light = scheme == .light
+        let highContrast = contrast == .increased
+        let calm = reduced
+        return Canvas { context, canvasSize in
+            Self.draw(&context, size: canvasSize, time: elapsed, calm: calm, highContrast: highContrast, light: light)
+        }
+        .aspectRatio(ratio, contentMode: .fit)
+        .frame(maxWidth: min(320, 420 * ratio))
+        .background(Color(uiColor: .secondarySystemBackground), in: shape)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(Color.primary.opacity(highContrast ? 0.45 : 0.12), lineWidth: 1 / displayScale) }
+        .overlay(alignment: .bottomTrailing) {
+            GlassEffectContainer {
+                Text("\(progress)%").font(.subheadline.weight(.medium)).monospacedDigit()
+                    .padding(.horizontal, 13).padding(.vertical, 8)
+                    .glassEffect(.regular, in: .capsule)
+            }.padding(12)
+        }
+    }
+
+    nonisolated private static func draw(_ context: inout GraphicsContext, size: CGSize, time: Double,
+                                         calm: Bool, highContrast: Bool, light: Bool) {
+        let columns = max(1, Int(size.width / 14))
+        let rows = max(1, Int(size.height / 14))
+        let dx = size.width / CGFloat(columns)
+        let dy = size.height / CGFloat(rows)
+        let color = light ? Color(red: 0.08, green: 0.39, blue: 0.94) : Color(red: 0.24, green: 0.61, blue: 1)
+        for row in 0..<rows {
+            for column in 0..<columns {
+                let u = Double(column) - Double(columns) * 0.47
+                let v = Double(row) - Double(rows) * 0.44
+                let radial = sin(hypot(u, v) * 0.68 - time * 2.5)
+                let diagonal = cos((u + v) * 0.35 - time * 1.55)
+                let wave = calm ? 0.42 : 0.5 + 0.32 * radial + 0.18 * diagonal
+                let radius = CGFloat(1.2 + 2.25 * wave)
+                let x = (CGFloat(column) + 0.5) * dx - radius
+                let y = (CGFloat(row) + 0.5) * dy - radius
+                let rect = CGRect(x: x, y: y, width: 2 * radius, height: 2 * radius)
+                let opacity = (highContrast ? 0.4 : 0.15) + 0.6 * wave
+                context.fill(Path(ellipseIn: rect), with: .color(color.opacity(opacity)))
+            }
+        }
+    }
+}
+
+private struct GeneratedImageCard: View {
+    let store: Store
+    let source: PhotoSource
+    let open: () -> Void
+    @State private var image: UIImage?
+    @State private var revealed = false
+    @State private var failed = false
+    @State private var retry = 0
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        Group {
+            if let image {
+                completed(image)
+            } else if failed {
+                Button("重新加载图片", systemImage: "arrow.clockwise") { retry += 1 }
+                    .buttonStyle(.glass)
+            } else {
+                ProgressView().frame(maxWidth: 320, minHeight: 220)
+            }
+        }
+        .task(id: retry) { await load() }
+    }
+
+    private func load() async {
+        guard image == nil else { return }
+        failed = false
+        do {
+            let photo: UIImage
+            if let cached = store.imageCache.localImage(source) {
+                photo = cached
+            } else {
+                photo = try await store.imageCache.load(source, api: store.api, full: true)
+            }
+            try Task.checkCancellation()
+            image = photo
+            try await Task.sleep(for: .milliseconds(65))
+            withAnimation(.easeOut(duration: reduced ? 0.2 : 0.45)) { revealed = true }
+        } catch {
+            if image != nil { revealed = true }
+            else if !Task.isCancelled { failed = true }
+        }
+    }
+
+    private func completed(_ original: UIImage) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let photo = Image(uiImage: original)
+        let ratio = original.size.width / max(original.size.height, 1)
+        let size = ratio < 0.9 ? "1024x1536" : ratio > 1.1 ? "1536x1024" : "auto"
+        return Button(action: open) {
+            photo.resizable().scaledToFit().frame(maxWidth: min(420, 420 * ratio))
+                .blur(radius: reduced || revealed ? 0 : 7)
+                .opacity(revealed ? 1 : 0)
+                .overlay {
+                    if !revealed {
+                        ImageGenProgressCard(started: .now, size: size, complete: true)
+                            .transition(.opacity).allowsHitTesting(false)
+                    }
+                }
+                .clipShape(shape)
+                .overlay { shape.strokeBorder(Color.primary.opacity(contrast == .increased ? 0.45 : 0.12), lineWidth: 1 / displayScale) }
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain).accessibilityLabel("查看生成图像")
+        .overlay(alignment: .bottomTrailing) {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    EditImageButton(store: store, source: source) {}
+                    ShareLink(item: photo, preview: SharePreview("生成图像", image: photo)) {
+                        Label("分享", systemImage: "square.and.arrow.up").labelStyle(.iconOnly)
+                    }.buttonBorderShape(.circle)
+                }.buttonStyle(.glass).controlSize(.large)
+            }
+            .padding(12).opacity(revealed ? 1 : 0)
         }
     }
 }

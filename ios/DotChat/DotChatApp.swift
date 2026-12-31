@@ -130,6 +130,7 @@ import UIKit
             } else {
                 fresh.current.id = old.current.id
             }
+            fresh.imageMode = old.imageMode
             fresh.draft = old.draft
             fresh.attachments = old.attachments
         }
@@ -185,10 +186,7 @@ private struct Home: View {
         let attachments: [Attachment]
     }
     @State private var deferredSend: SendIntent?
-    @State private var loggingOut = false
     @State private var revoking = false
-    @State private var revokeFailed = false
-    @AppStorage("appearance") private var appearance = "auto"
     private var unpaired: Bool { store.api.token.isEmpty }
     private var dots: Bool { store.current.id == "dots" }
     private func reveal(_ value: Bool) {
@@ -197,7 +195,13 @@ private struct Home: View {
     private func show(_ target: Panel) {
         reveal(false)
         if target == .settings { chooseTab(.account); return }
-        if target == .images { store.requestedPhotos += 1; return }
+        if target == .images {
+            if tab == .account { chooseTab(.chats) }
+            store.imageMode = true
+            store.requestedInput += 1
+            editing = true
+            return
+        }
         if restoring { deferredPanel = target; return }
         panel = unpaired ? .pair : target
     }
@@ -210,7 +214,7 @@ private struct Home: View {
 
     private func finishRestoration() {
         defer { deferredPanel = nil; deferredSend = nil }
-        if let send = deferredSend, send.chatID == store.current.id,
+        if let send = deferredSend, !store.imageMode, send.chatID == store.current.id,
            send.text == store.draft, send.attachments == store.attachments {
             if unpaired { show(.pair) }
             else { editing = false; store.send() }
@@ -226,14 +230,14 @@ private struct Home: View {
     @FocusState private var editing: Bool
 
     private func chooseTab(_ next: Destination) {
-        guard tab != next else { return }
+        guard !revoking, tab != next else { return }
         editing = false
         open = false
         if next == .assistant && !dots {
             previous = store.current
             store.select(store.chats.first(where: { $0.id == "dots" }) ?? Chat(id:"dots",title:"Dot"))
         } else if next == .chats && dots {
-            if let previous, previous.updated == 0 || store.chats.contains(where:{$0.id == previous.id}) {
+            if let previous, previous.updated == 0 || store.chats.contains(where:{$0.id == previous.id}) || store.localImageChats.contains(where: { $0.id == previous.id }) {
                 store.select(previous)
             } else { store.newChat() }
         }
@@ -358,7 +362,7 @@ private struct Home: View {
                         .opacity(tab == .account ? 0 : 1)
                         .allowsHitTesting(tab != .account)
                         .accessibilityHidden(tab == .account)
-                    options(.settings)
+                    SettingsView(store: store, revoking: $revoking, onPair: { show(.pair) }, resetDevice: resetDevice)
                         .opacity(tab == .account ? 1 : 0)
                         .allowsHitTesting(tab == .account)
                         .accessibilityHidden(tab != .account)
@@ -433,8 +437,8 @@ private struct Home: View {
             }
             case .dots: DotsSettings(api:store.api).onDisappear { store.synchronize() }
             case .history: ImportList(store:store)
-            case .settings, .projects: options(target)
-            case .images: EmptyView()
+            case .projects: projectOptions
+            case .settings, .images: EmptyView()
             }
         }
         #if DEBUG && targetEnvironment(simulator)
@@ -507,7 +511,8 @@ private struct Home: View {
                                 .clipped()
                                 .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:showSuggestions)
                         }
-                        Composer(store:store, active:tab != .account, showFiles:{show(.files)},showProjects:{show(.projects)},
+                        Composer(store:store, active:tab != .account && !open, showFiles:{show(.files)},showProjects:{show(.projects)},
+                                 showSettings: { show(.settings); store.requestedImageSettings += 1 },
                                  requestPairing:requestPairing,focus:$editing,systemInteraction:$systemInteraction)
                             .layoutPriority(1)
                     }
@@ -519,10 +524,11 @@ private struct Home: View {
                 .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
                 .overlay(alignment: .top) { if assistant { dotHeader } }
         }
+        .modifier(ComposerMenuOverlay())
     }
 
     private var showSuggestions: Bool {
-        store.draft.isEmpty && store.attachments.isEmpty
+        !store.imageMode && store.draft.isEmpty && store.attachments.isEmpty
     }
 
     private var hasConversation: Bool {
@@ -587,7 +593,7 @@ private struct Home: View {
                 shortcut("安排定时任务","clock"){ store.draft = "每天上午九点"; editing = true }
                 shortcut("管理记忆与任务","slider.horizontal.3"){ show(.dots) }
             } else {
-                shortcut("查看服务器文件","folder"){ show(.files) }
+                shortcut("创建图像","photo.badge.plus"){ show(.images) }
                 shortcut("撰写或编辑","pencil"){ store.draft = "帮我撰写"; editing = true }
                 shortcut("选择项目","square.stack.3d.up"){ show(.projects) }
             }
@@ -640,68 +646,25 @@ private struct Home: View {
         }
     }
 
-    private func options(_ target: Panel) -> some View {
+    private var projectOptions: some View {
         NavigationStack {
             Form {
-                if target == .settings {
-                    Section("外观") {
-                        Picker("主题",selection:$appearance) {
-                            Text("跟随系统").tag("auto")
-                            Text("浅色").tag("light")
-                            Text("深色").tag("dark")
-                        }.pickerStyle(.segmented)
-                        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: appearance)
-                    }
-                    Section("服务器") {
-                        if unpaired { Button("配对服务器",systemImage:"qrcode.viewfinder") { show(.pair) } }
-                        else {
-                            LabeledContent("地址",value:store.api.url.host ?? "")
-                            if let issue = store.connectionIssue {
-                                Label(issue,systemImage:"exclamationmark.triangle").foregroundStyle(.secondary)
-                            } else if store.online { LabeledContent("实时同步",value:"已连接") }
-                            if revoking { ProgressView("正在撤销设备授权") }
-                            else { Button("解除配对",role:.destructive) { loggingOut = true } }
+                Section {
+                    Button("独立工作区") { choose("") }
+                    ForEach(store.projects) { p in
+                        Button { choose(p.id) } label: {
+                            Label(p.name, systemImage: p.id == store.current.projectId ? "checkmark.circle.fill" : "folder")
                         }
                     }
-                    Section { LabeledContent("DotChat",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0") }
-                } else {
-                    Section {
-                        Button("独立工作区") { choose("") }
-                        ForEach(store.projects) { p in
-                            Button { choose(p.id) } label: {
-                                Label(p.name,systemImage:p.id == store.current.projectId ? "checkmark.circle.fill" : "folder")
-                            }
-                        }
-                    } footer: {
-                        Text(dots ? "切换目录会让 Dots 使用新的 Codex 上下文。长期记忆保留。" : "选择项目会打开新对话。读写权限可以在顶部模型菜单中开启。")
-                    }
+                } footer: {
+                    Text(dots ? "切换目录会让 Dots 使用新的 Codex 上下文。长期记忆保留。" : "选择项目会打开新对话。读写权限可以在顶部模型菜单中开启。")
                 }
             }
-                .contentMargins(.bottom, target == .settings ? 56 : 0, for: .scrollContent)
-                .navigationTitle(target == .settings ? "我的" : "项目")
-                .toolbar { if target == .projects { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } } }
-                .interactiveDismissDisabled(revoking)
-                .alert("无法确认服务器已撤销授权",isPresented:$revokeFailed) {
-                    Button("仅清除本机数据",role:.destructive){ resetDevice() }
-                    Button("取消",role:.cancel){}
-                } message: { Text("请检查网络后重试。若仅清除本机数据，请在服务器上手动撤销此设备。") }
-                .confirmationDialog("解除设备配对并清除本机缓存、草稿和待发送消息？",isPresented:$loggingOut,titleVisibility:.visible) {
-                    Button("解除配对",role:.destructive){
-                        revoking = true
-                        Task {
-                            defer { revoking = false }
-                            do {
-                                let result: Ack = try await store.api.post("/logout",[String:String]())
-                                if result.ok { resetDevice() } else { revokeFailed = true }
-                            } catch {
-                                if (error as? APIError)?.statusCode == 401 { resetDevice() }
-                                else { revokeFailed = true }
-                            }
-                        }
-                    }
-                }
+            .navigationTitle("项目")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { panel = nil } } }
         }
     }
+
     private func resetDevice() {
         API.clear()
         panel = nil

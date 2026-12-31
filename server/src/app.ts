@@ -5,14 +5,25 @@ import {mkdirSync, realpathSync, statSync, rmSync} from 'node:fs';
 import {lstat,realpath,open} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {extname,resolve,sep, isAbsolute, parse} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {Auth} from './auth.js';
 import {Database,chat,message} from './database.js';
 import {fileRoutes,type Project} from './files.js';
-import {Turns,idSchema,fail} from './turns.js';
+import {Turns,idSchema,fail,attachmentSchema,attachedMessage} from './turns.js';
 import type {CodexEngine} from './types.js';
 import {effortFallback,picker} from './models.js';
+
+const imageMessageSchema=z.strictObject({
+  id:idSchema,requestId:z.uuid(),assistantId:z.uuid().optional(),
+  prompt:z.string().trim().min(1).max(150000),model:z.string().trim().max(180).default(''),
+  projectId:z.string().max(128).default(''),
+  attachments:z.array(attachmentSchema.strict()).max(12).default([]),
+  image:z.strictObject({
+    name:attachmentSchema.shape.name.refine(name=>!name.startsWith('.')&&!/\p{Cc}/u.test(name)&&/^\.(png|jpe?g|webp|gif)$/i.test(extname(name))),
+    data:z.string().min(1)
+  })
+}).refine(s=>s.requestId.toLowerCase()!==s.assistantId?.toLowerCase());
 
 export async function createApp(dataDir:string,engine:CodexEngine,config:unknown=[],models:string[]=[]){
   const fallback = effortFallback(process.env.DOTCHAT_MODEL_EFFORTS);
@@ -108,6 +119,46 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     } finally { await handle.close(); }
   });
   app.post('/send',async req=>{await turns.submit(req.body);return ok});
+  // Two independent 12 MiB allowances expand to 32 MiB of base64 plus JSON.
+  app.post('/image-message',{bodyLimit:34*1024*1024},async req=>{
+    const s=imageMessageSchema.parse(req.body);
+    const {id,requestId,prompt,model,projectId,attachments,image}=s;
+    const assistantId=s.assistantId??randomUUID();
+    const digest=createHash('sha256').update(JSON.stringify([
+      id,prompt,model,projectId,attachments,image.name,image.data
+    ])).digest('hex');
+    const accepted=await turns.reserve({...s,assistantId},digest,async project=>{
+      const uploads=attachments.some(a=>a.data!=null)?[requestId,assistantId]:[assistantId];
+      const {c,user,assistant}=await turns.withUploads(id,uploads,async()=>{
+        await turns.storeAttachments(id,requestId,attachments,project);
+        await turns.storeAttachments(id,assistantId,[image]);
+        if(turns.closed)fail(503,'服务正在关闭');
+        const user=attachedMessage('user',prompt,requestId,attachments,projectId);
+        const assistant=attachedMessage('assistant','',assistantId,[image]);
+        if(model)assistant.model=model;
+        const c=db.get(id)??{...chat(id,Array.from(prompt).slice(0,36).join('')),projectId};
+        if(id==='dots')c.title=turns.dots.name;
+        Object.assign(c,{status:'completed',updated:Date.now(),archived:false});
+        db.transaction(()=>{
+          if(db.receipt(requestId)?.cancelled)fail(410,'此消息已取消');
+          db.claim(user.id,id,digest);
+          db.save(c);
+          db.put(id,user);
+          db.put(id,assistant);
+        });
+        return {c,user,assistant};
+      });
+      push({type:'chat',chatId:id,chat:c});
+      for(const msg of [user,assistant])push({type:'message',chatId:id,message:msg});
+      return {assistantId};
+    });
+    if(accepted.assistantId)return {...ok,assistantId:accepted.assistantId};
+    // The pair was inserted together and can be older than the latest page.
+    // A deleted chat retains only its receipt and must stay deleted.
+    const existing=db.db.prepare('SELECT id FROM messages WHERE chat=? AND seq=(SELECT seq+1 FROM messages WHERE id=? COLLATE NOCASE AND chat=?)')
+      .get(id,requestId,id);
+    return {...ok,assistantId:existing?.id??assistantId};
+  });
   app.post('/branch',async req=>{
     const {id,messageId}=z.object({id:idSchema,messageId:z.string().min(1).max(128)}).parse(req.body);
     const source=db.get(id)??fail(404,'找不到原对话');

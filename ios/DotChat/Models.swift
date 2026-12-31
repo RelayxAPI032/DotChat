@@ -72,6 +72,21 @@ struct Attachment: Codable, Hashable, Sendable {
     var path: String?
     var data: String?
 }
+
+struct ImageMessageRequest: Encodable, Sendable {
+    let id, requestId, assistantId, prompt, model, projectId: String
+    let attachments: [Attachment]
+    let image: Attachment
+}
+
+struct ImageTurn: Sendable {
+    let chat: Chat
+    let user: Message
+    var assistant: Message
+    let size: String
+    let started: Date
+    var generating: Bool { assistant.files.isEmpty }
+}
 struct RemoteThread: Codable, Identifiable, Sendable { var id: String; var title: String; var projectId: String }
 struct Snapshot: Codable, Sendable { var projects: [Project]; var chats: [Chat] }
 struct Page: Codable, Sendable { var messages: [Message]; var more: Bool; var seq: Int }
