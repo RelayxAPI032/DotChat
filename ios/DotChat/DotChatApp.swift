@@ -272,10 +272,6 @@ private struct Home: View {
         }
     }
 
-    private var selection: Binding<Destination> {
-        Binding(get:{tab}, set:{chooseTab($0)})
-    }
-
     var body: some View {
         GeometryReader { geo in
             let width = max(1,min(370,geo.size.width * 0.795))
@@ -286,20 +282,24 @@ private struct Home: View {
                     .offset(x:(x-width)*0.22)
                     .allowsHitTesting(open)
                     .accessibilityHidden(!open)
-                TabView(selection:selection) {
-                    Tab("聊天",systemImage:"bubble.left.and.bubble.right",value:Destination.chats) {
-                        conversation(false)
-                    }
-                    Tab(store.dotName,systemImage:"circle.hexagongrid",value:Destination.assistant) {
-                        conversation(true)
-                    }
-                    Tab("我的",systemImage:"person.crop.circle",value:Destination.account) {
-                        options(.settings)
-                    }
+                ZStack {
+                    conversation(false)
+                        .opacity(tab == .chats ? 1 : 0)
+                        .allowsHitTesting(tab == .chats)
+                        .accessibilityHidden(tab != .chats)
+                    conversation(true)
+                        .opacity(tab == .assistant ? 1 : 0)
+                        .allowsHitTesting(tab == .assistant)
+                        .accessibilityHidden(tab != .assistant)
+                    options(.settings)
+                        .opacity(tab == .account ? 1 : 0)
+                        .allowsHitTesting(tab == .account)
+                        .accessibilityHidden(tab != .account)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !editing {
-                        compactBar.padding(.vertical, 4)
+                        compactBar.padding(.top, 6).padding(.bottom, 2)
                             .transition(reduced ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -447,7 +447,6 @@ private struct Home: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { if !assistant { conversationToolbar } }
             .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
-            .toolbar(.hidden, for: .tabBar)
             .overlay(alignment: .top) { if assistant { dotHeader } }
         }
     }
@@ -609,7 +608,6 @@ private struct Home: View {
                     }
                 }
             }
-                .toolbar(target == .settings ? .hidden : .automatic, for: .tabBar)
                 .navigationTitle(target == .settings ? "我的" : "项目")
                 .toolbar { if target == .projects { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } } }
                 .interactiveDismissDisabled(revoking)
