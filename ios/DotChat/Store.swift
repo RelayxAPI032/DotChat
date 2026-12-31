@@ -290,7 +290,7 @@ private actor LocalHistory {
         older?.cancel()
         older = nil
         if current.id != c.id {
-            if current.updated != 0 || inflight[current.id] != nil {
+            if current.updated != 0 || inflight[current.id] != nil || c.id == "dots" || current.id == "dots" {
                 drafts[current.id] = draft.isEmpty && attachments.isEmpty ? nil :
                     Composition(text: draft, attachments: attachments, projectId: current.projectId)
             }
@@ -318,7 +318,7 @@ private actor LocalHistory {
     }
     func select(_ chat: Chat) {
         switchTo(chats.first(where: { $0.id == chat.id }) ?? chat)
-        guard !api.token.isEmpty else { return }
+        guard !api.token.isEmpty, chat.updated > 0 || chat.id == "dots" else { return }
         let selected = generation
         loading = true
         Task {

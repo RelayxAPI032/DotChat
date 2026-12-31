@@ -69,37 +69,98 @@ private struct Home: View {
     }
     private func show(_ target: Panel) {
         reveal(false)
-        panel = unpaired && target != .settings ? .pair : target
+        if target == .settings { chooseTab(.account); return }
+        panel = unpaired ? .pair : target
     }
+    private enum Destination: Int, Hashable { case chats, assistant, account }
+    @State private var tab: Destination = .chats
+    @State private var previous: Chat?
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @FocusState private var editing: Bool
+
+    private func chooseTab(_ next: Destination) {
+        guard tab != next else { return }
+        editing = false
+        reveal(false)
+        if next == .assistant && !dots {
+            previous = store.current
+            store.select(store.chats.first(where: { $0.id == "dots" }) ?? Chat(id:"dots",title:"Dots"))
+        } else if next == .chats && dots {
+            if let previous, previous.updated == 0 || store.chats.contains(where:{$0.id == previous.id}) {
+                store.select(previous)
+            } else { store.newChat() }
+        }
+        tab = next
+    }
+    private var selection: Binding<Destination> {
+        Binding(get:{tab}, set:{chooseTab($0)})
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let width = min(360, geo.size.width * 0.85)
+            let width = min(370,geo.size.width * 0.795)
             let x = max(0,min(width,(open ? width : 0) + movement))
-            ZStack(alignment: .leading) {
+            ZStack(alignment:.leading) {
                 Sidebar(store:store, close:{ reveal(false) }, show:show)
                     .frame(width:width)
-                    .offset(x:x-width)
+                    .offset(x:(x-width)*0.22)
+                    .allowsHitTesting(open)
                     .accessibilityHidden(!open)
-                chat
-                    .overlay {
-                        if x > 0 {
-                            Color.black.opacity(0.21 * x / width).ignoresSafeArea()
-                                .onTapGesture { reveal(false) }
-                        }
+                TabView(selection:selection) {
+                    Tab("聊天",systemImage:"bubble.left.and.bubble.right",value:Destination.chats) {
+                        conversation(false)
                     }
-                    .offset(x:x)
-                    .accessibilityHidden(open)
+                    Tab("Dots",systemImage:"circle.hexagongrid",value:Destination.assistant) {
+                        conversation(true)
+                    }
+                    Tab("我的",systemImage:"person.crop.circle",value:Destination.account) {
+                        options(.settings)
+                    }
+                }
+                .tabBarMinimizeBehavior(.never)
+                .overlay {
+                    if x > 0 {
+                        Color(uiColor:.systemBackground).opacity(0.47 * x / width).ignoresSafeArea()
+                            .onTapGesture { reveal(false) }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius:52*x/width,style:.continuous))
+                .shadow(color:.black.opacity(0.13*x/width),radius:22,x:-5,y:0)
+                .offset(x:x)
+                .accessibilityHidden(open)
             }
-            .simultaneousGesture(DragGesture(minimumDistance: 16)
-                .updating($movement) { v, drag, _ in
-                    if (open ? v.startLocation.x >= width - 20 : v.startLocation.x < 32) && abs(v.translation.width) > abs(v.translation.height) * 1.5 {
+            .simultaneousGesture(DragGesture(minimumDistance:12)
+                .updating($movement){ v,drag,_ in
+                    let canOpen = tab != .account && v.startLocation.x < 34 && v.translation.width > 0
+                    let canClose = v.startLocation.x >= width - 22
+                    if (open ? canClose : canOpen) && abs(v.translation.width) > abs(v.translation.height)*1.45 {
                         drag = v.translation.width
                     }
-                }.onEnded { v in
-                    guard (open ? v.startLocation.x >= width - 20 : v.startLocation.x < 32), abs(v.translation.width) > abs(v.translation.height)*1.5 else { return }
-                    reveal((open ? width : 0) + v.predictedEndTranslation.width > width/2)
+                }
+                .onEnded { v in
+                    guard abs(v.translation.width) > abs(v.translation.height)*1.45 else { return }
+                    if open {
+                        if v.startLocation.x >= width - 22 { reveal(width + v.predictedEndTranslation.width > width/2) }
+                        return
+                    }
+                    if v.startLocation.x < 34 && v.translation.width > 0 && tab != .account {
+                        reveal(v.predictedEndTranslation.width > width/2)
+                        return
+                    }
+                    guard v.startLocation.y < geo.size.height - 125, v.startLocation.y > 55,
+                          abs(v.translation.width) > 56, abs(v.predictedEndTranslation.width) > geo.size.width*0.35,
+                          !editing, !revoking else { return }
+                    let direction = v.translation.width < 0 ? 1 : -1
+                    if let next = Destination(rawValue:tab.rawValue+direction) {
+                        withAnimation(reduced ? nil : .snappy(duration:0.28)) { chooseTab(next) }
+                    }
                 })
         }
+        .onChange(of:store.current.id) { _,id in
+            if id == "dots" && tab == .chats { tab = .assistant }
+            if id != "dots" && tab == .assistant { tab = .chats }
+        }
+        .onChange(of:open) { _,value in if value { editing = false } }
         .sheet(item:$panel) { target in
             switch target {
             case .pair: PairingView { api in panel = nil; connect(api) }
@@ -123,6 +184,8 @@ private struct Home: View {
                 open = true
             }
             if CommandLine.arguments.contains("-previewPair") { panel = .pair }
+            if CommandLine.arguments.contains("-previewDots") { chooseTab(.assistant) }
+            if CommandLine.arguments.contains("-previewSettings") { chooseTab(.account) }
         }
         #endif
         .alert("提示", isPresented:Binding(get:{store.error != nil},set:{if !$0 { store.error = nil }})) {
@@ -130,43 +193,76 @@ private struct Home: View {
         } message: { Text(store.error ?? "") }
     }
 
-    private var chat: some View {
+    private func conversation(_ assistant:Bool) -> some View {
         NavigationStack {
-            Transcript(store:store)
-                .safeAreaInset(edge:.bottom,spacing:0) {
-                    Composer(store:store,showFiles:{ show(.files) },showProjects:{ show(.projects) },requestPairing:{ show(.pair) })
-                }
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement:.topBarLeading) {
-                        Button("侧边栏",systemImage:"line.3.horizontal") { reveal(true) }
-                    }
-                    ToolbarItem(placement:.principal) {
-                        Menu {
-                            modelControls
-                        } label: {
-                            VStack(spacing:2) {
-                                HStack(spacing:5) {
-                                    Text(dots ? "Dots" : store.current.model.isEmpty ? "Codex" : store.current.model)
-                                        .font(.headline).lineLimit(1)
-                                    Image(systemName:"chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
-                                }
-                                if !store.online {
-                                    Text(unpaired ? "连接服务器" : "正在重新连接").font(.caption2).foregroundStyle(.secondary)
-                                } else if let p = store.projects.first(where:{$0.id == store.current.projectId}) {
-                                    Text(p.name).lineLimit(1).font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }.foregroundStyle(.primary)
+            Group {
+                if assistant == dots {
+                    Transcript(store:store)
+                } else { Color.clear }
+            }
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { editing = false }
+            .safeAreaInset(edge:.bottom,spacing:0) {
+                if assistant == dots {
+                    VStack(alignment:.leading,spacing:6) {
+                        if store.messages.isEmpty && !store.current.busy && !editing && verticalSize != .compact {
+                            suggestions(assistant)
                         }
-                    }
-                    ToolbarItemGroup(placement:.topBarTrailing) {
-                        if dots {
-                            Button("Dots 设置",systemImage:"ellipsis") { show(.dots) }
-                        }
-                        Button("新对话",systemImage:"square.and.pencil") { store.newChat() }
+                        Composer(store:store,showFiles:{show(.files)},showProjects:{show(.projects)},requestPairing:{show(.pair)},focus:$editing)
                     }
                 }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.topBarLeading) {
+                    Button("侧边栏",systemImage:"line.2.horizontal.decrease") { reveal(true) }
+                }
+                ToolbarSpacer(.fixed,placement:.topBarLeading)
+                ToolbarItem(placement:.topBarLeading) {
+                    if unpaired {
+                        Button { show(.pair) } label: {
+                            Label(assistant ? "Dots" : "连接",systemImage:"sparkle").labelStyle(.titleAndIcon)
+                                .font(.headline).foregroundStyle(.blue)
+                        }
+                    } else {
+                        Menu { modelControls } label: {
+                            HStack(spacing:5) {
+                                Image(systemName:store.online ? "sparkle" : "wifi.slash")
+                                Text(assistant ? "Dots" : store.current.model.isEmpty ? "Codex" : store.current.model).lineLimit(1)
+                                Image(systemName:"chevron.down").font(.caption2.bold())
+                            }.font(.headline).foregroundStyle(.blue)
+                        }
+                    }
+                }
+                ToolbarItem(placement:.topBarTrailing) {
+                    if assistant { Button("Dots 设置",systemImage:"ellipsis") { show(.dots) } }
+                    else { Button("新对话",systemImage:"square.and.pencil") { store.newChat() } }
+                }
+            }
         }
+    }
+
+    private func suggestions(_ assistant:Bool) -> some View {
+        VStack(alignment:.leading,spacing:2) {
+            if assistant {
+                shortcut("记住我的偏好","brain"){ store.draft = "记住，我喜欢"; editing = true }
+                shortcut("安排定时任务","clock"){ store.draft = "每天上午九点"; editing = true }
+                shortcut("管理记忆与任务","slider.horizontal.3"){ show(.dots) }
+            } else {
+                shortcut("查看服务器文件","folder"){ show(.files) }
+                shortcut("撰写或编辑","pencil"){ store.draft = "帮我撰写"; editing = true }
+                shortcut("选择项目","square.stack.3d.up"){ show(.projects) }
+            }
+        }.padding(.horizontal,26).padding(.bottom,4)
+    }
+    private func shortcut(_ title:String,_ icon:String,action:@escaping ()->Void) -> some View {
+        Button(action:action) {
+            HStack(spacing:13) {
+                Image(systemName:icon).font(.title3).frame(width:22)
+                Text(title).font(.body)
+            }.frame(minHeight:44).contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundStyle(.secondary)
     }
 
     @ViewBuilder private var modelControls: some View {
@@ -207,7 +303,7 @@ private struct Home: View {
                         }.pickerStyle(.segmented)
                     }
                     Section("服务器") {
-                        if unpaired { Button("配对服务器") { panel = .pair } }
+                        if unpaired { Button("配对服务器",systemImage:"qrcode.viewfinder") { panel = .pair } }
                         else {
                             LabeledContent("地址",value:store.api.url.host ?? "")
                             LabeledContent("状态",value:store.online ? "在线" : "连接中")
@@ -228,8 +324,8 @@ private struct Home: View {
                         Text(dots ? "切换目录会让 Dots 使用新的 Codex 上下文。长期记忆保留。" : "选择项目会打开新对话。读写权限可以在顶部模型菜单中开启。")
                     }
                 }
-            }.navigationTitle(target == .settings ? "设置" : "项目")
-                .toolbar { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil}.disabled(revoking) } }
+            }.navigationTitle(target == .settings ? "我的" : "项目")
+                .toolbar { if target == .projects { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } } }
                 .interactiveDismissDisabled(revoking)
                 .alert("无法确认服务器已撤销授权",isPresented:$revokeFailed) {
                     Button("仅清除本机数据",role:.destructive){ resetDevice() }

@@ -10,6 +10,7 @@ struct Composer: View {
     let showFiles: () -> Void
     let showProjects: () -> Void
     var requestPairing: (() -> Void)? = nil
+    var focus: FocusState<Bool>.Binding
 
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -29,20 +30,20 @@ struct Composer: View {
 
     var body: some View {
         GlassEffectContainer(spacing: 6) {
-            HStack(alignment: .bottom, spacing: 10) {
-                addMenu
                 VStack(spacing: 0) {
                     if !store.attachments.isEmpty || pending != nil {
                         attachments
                     }
-                    HStack(alignment: .bottom, spacing: 4) {
-                        TextField(store.current.id == "dots" ? "给 Dots 发消息" : "询问任何问题", text: $store.draft, axis: .vertical)
+                    HStack(alignment: .bottom, spacing: 2) {
+                        addMenu
+                        TextField(store.current.id == "dots" ? "给 Dots 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
+                            .focused(focus)
                             .textFieldStyle(.plain)
                             .font(.body)
                             .lineLimit(1...((verticalSize == .compact || typeSize.isAccessibilitySize) ? 2 : 6))
                             .padding(.vertical, 10)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .padding(.leading, 15)
+                            .padding(.leading, 1)
                         if store.current.status == "running" && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty {
                             Button("追加指令",systemImage:"arrow.turn.down.right") { store.steer() }
                                 .labelStyle(.iconOnly).buttonStyle(.plain)
@@ -54,9 +55,8 @@ struct Composer: View {
                 }
                 .padding(3)
                 .glassEffect(.regular, in: .rect(cornerRadius: 25))
-            }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 22)
         .padding(.vertical, 6)
         .photosPicker(isPresented: $pickingPhotos, selection: $photos,
                       maxSelectionCount: max(1, available), selectionBehavior: .ordered,
@@ -118,13 +118,13 @@ struct Composer: View {
         } label: {
             Label("添加附件或选择项目", systemImage: "plus")
                 .labelStyle(.iconOnly)
-                .font(.title3.weight(.medium))
+                .font(.title2.weight(.medium))
+                .frame(width:44,height:44)
+                .contentShape(Circle())
         }
         .menuOrder(.fixed)
-        .buttonStyle(.glass)
-        .buttonBorderShape(.circle)
-        .controlSize(.large)
-        .frame(minWidth: 44, minHeight: 50)
+        .buttonStyle(.plain)
+        .tint(.primary)
     }
 
     private var action: some View {
@@ -140,6 +140,7 @@ struct Composer: View {
         } label: {
             Image(systemName: busy ? "stop.circle.fill" : "arrow.up.circle.fill")
                 .font(.largeTitle)
+                .foregroundStyle(.blue)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Circle())
         }

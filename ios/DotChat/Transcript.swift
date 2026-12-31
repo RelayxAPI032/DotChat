@@ -6,12 +6,7 @@ struct Transcript: View {
 
     var body: some View {
         if store.messages.isEmpty && !store.current.busy {
-            Text("今天想聊点什么？")
-                .font(.title2.weight(.semibold))
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             MessageHistory(store: store)
                 .id(store.current.id)
