@@ -51,6 +51,22 @@ enum Panel: String, Identifiable {
     var id: String { rawValue }
 }
 
+// Navigation bars and the system tab bar extend past the safe-area layout box.
+// The drawer clips the screen's outside corners only, never the tab labels.
+private struct ScreenEdge: Shape {
+    var radius: CGFloat
+    var top: CGFloat
+    var bottom: CGFloat
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+    func path(in rect: CGRect) -> Path {
+        let full = CGRect(x:rect.minX, y:rect.minY - top, width:rect.width, height:rect.height + top + bottom)
+        return Path(roundedRect:full,cornerRadius:radius,style:.continuous)
+    }
+}
+
 private struct Home: View {
     @Bindable var store: Store
     let connect: (API?) -> Void
@@ -65,7 +81,7 @@ private struct Home: View {
     private var unpaired: Bool { store.api.token.isEmpty }
     private var dots: Bool { store.current.id == "dots" }
     private func reveal(_ value: Bool) {
-        withAnimation(reduced ? nil : .smooth(duration: 0.29)) { open = value }
+        withAnimation(reduced ? nil : .spring(duration:0.32,bounce:0.06)) { open = value }
     }
     private func show(_ target: Panel) {
         reveal(false)
@@ -98,7 +114,7 @@ private struct Home: View {
 
     var body: some View {
         GeometryReader { geo in
-            let width = min(370,geo.size.width * 0.795)
+            let width = max(1,min(370,geo.size.width * 0.795))
             let x = max(0,min(width,(open ? width : 0) + movement))
             ZStack(alignment:.leading) {
                 Sidebar(store:store, close:{ reveal(false) }, show:show)
@@ -124,7 +140,7 @@ private struct Home: View {
                             .onTapGesture { reveal(false) }
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius:52*x/width,style:.continuous))
+                .clipShape(ScreenEdge(radius:52*x/width,top:max(70,geo.safeAreaInsets.top),bottom:max(44,geo.safeAreaInsets.bottom)))
                 .shadow(color:.black.opacity(0.13*x/width),radius:22,x:-5,y:0)
                 .offset(x:x)
                 .accessibilityHidden(open)
@@ -206,7 +222,7 @@ private struct Home: View {
             .safeAreaInset(edge:.bottom,spacing:0) {
                 if assistant == dots {
                     VStack(alignment:.leading,spacing:6) {
-                        if store.messages.isEmpty && !store.current.busy && !editing && verticalSize != .compact {
+                        if store.messages.isEmpty && store.draft.isEmpty && store.attachments.isEmpty && !store.current.busy && !editing && verticalSize != .compact {
                             suggestions(assistant)
                         }
                         Composer(store:store,showFiles:{show(.files)},showProjects:{show(.projects)},requestPairing:{show(.pair)},focus:$editing)
@@ -216,15 +232,22 @@ private struct Home: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.topBarLeading) {
-                    Button("侧边栏",systemImage:"line.2.horizontal.decrease") { reveal(true) }
+                    Button { reveal(true) } label: {
+                        VStack(alignment:.leading,spacing:6) {
+                            Capsule().frame(width:18,height:2)
+                            Capsule().frame(width:11,height:2)
+                        }.frame(width:22,height:22)
+                    }.accessibilityLabel("侧边栏")
                 }
                 ToolbarSpacer(.fixed,placement:.topBarLeading)
                 ToolbarItem(placement:.topBarLeading) {
                     if unpaired {
                         Button { show(.pair) } label: {
-                            Label(assistant ? "Dots" : "连接",systemImage:"sparkle").labelStyle(.titleAndIcon)
-                                .font(.headline).foregroundStyle(.blue)
-                        }
+                            HStack(spacing:5) {
+                                Image(systemName:"sparkle")
+                                Text(assistant ? "Dots" : "连接")
+                            }.font(.headline)
+                        }.tint(.blue).accessibilityLabel("配对服务器")
                     } else {
                         Menu { modelControls } label: {
                             HStack(spacing:5) {
@@ -232,7 +255,7 @@ private struct Home: View {
                                 Text(assistant ? "Dots" : store.current.model.isEmpty ? "Codex" : store.current.model).lineLimit(1)
                                 Image(systemName:"chevron.down").font(.caption2.bold())
                             }.font(.headline).foregroundStyle(.blue)
-                        }
+                        }.tint(.blue)
                     }
                 }
                 ToolbarItem(placement:.topBarTrailing) {

@@ -89,6 +89,25 @@ private actor LocalHistory {
     @ObservationIgnored private var retry: [String: Outgoing] = [:]
     @ObservationIgnored private var inflight: [String: Message] = [:]
     @ObservationIgnored private var drafts: [String: Composition] = [:]
+    // Keep a bounded set of recent transcripts for instant tab and drawer switches.
+    @ObservationIgnored private var recentPages: [String:Page] = [:]
+    @ObservationIgnored private var recentOrder: [String] = []
+    private func rememberPage() {
+        guard !loading, !messages.isEmpty else { return }
+        let id = current.id
+        let rows = Array(messages.suffix(50))
+        recentOrder.removeAll { $0 == id }
+        recentPages[id] = nil
+        var cost = 0
+        for m in rows {
+            cost += m.text.utf8.count + m.diff.utf8.count
+            cost += m.tools.reduce(0) { $0 + $1.utf8.count }
+            if cost > 2_000_000 { return }
+        }
+        recentPages[id] = Page(messages:rows,more:more || messages.count > rows.count,seq:floor)
+        recentOrder.append(id)
+        while recentOrder.count > 5 { recentPages[recentOrder.removeFirst()] = nil }
+    }
 
     init(api: API) {
         self.api = api
@@ -183,7 +202,11 @@ private actor LocalHistory {
         loading = false
         queued = []
     }
-    func clearCache() { Task { await cache.clear() } }
+    func clearCache() {
+        recentPages.removeAll()
+        recentOrder.removeAll()
+        Task { await cache.clear() }
+    }
     private func persist() {
         guard !api.token.isEmpty, cached, !loading, inflight[current.id] == nil else { return }
         let recent = Recent(state: Snapshot(projects: projects, chats: chats), current: current,
@@ -224,6 +247,8 @@ private actor LocalHistory {
             chats.removeAll { $0.id == f.chatId }
             if current.id == f.chatId { newChat() }
             if let id = f.chatId {
+                recentPages[id] = nil
+                recentOrder.removeAll { $0 == id }
                 drafts[id] = nil
                 retry[id] = nil
                 inflight[id] = nil
@@ -287,6 +312,7 @@ private actor LocalHistory {
     }
     private func switchTo(_ c: Chat) {
         flushDeltas()
+        rememberPage()
         older?.cancel()
         older = nil
         if current.id != c.id {
@@ -303,9 +329,10 @@ private actor LocalHistory {
         loading = false
         floor = -1
         queued = []
-        more = false
+        let cachedPage = recentPages[c.id]
+        more = cachedPage?.more ?? false
         current = c
-        messages = []
+        messages = cachedPage?.messages ?? []
     }
     func newChat(projectId: String = "") {
         if current.updated == 0, !current.busy, current.projectId != projectId, messages.isEmpty {

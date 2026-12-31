@@ -66,7 +66,8 @@ struct Sidebar: View {
                     }
                     .listRowInsets(EdgeInsets(top:0,leading:32,bottom:0,trailing:26))
                     .listRowSeparator(.hidden).listRowBackground(Color.clear)
-                    Divider().listRowInsets(EdgeInsets(top:0,leading:32,bottom:0,trailing:32))
+                    VStack { Divider() }.frame(maxWidth:.infinity)
+                        .listRowInsets(EdgeInsets(top:0,leading:32,bottom:0,trailing:32))
                         .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 } else if archived {
                     Button("返回对话",systemImage:"chevron.left"){ archived = false }

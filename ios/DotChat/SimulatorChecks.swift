@@ -47,6 +47,8 @@ import Foundation
             guard String(decoding:data,as:UTF8.self) == "sample" else { throw APIError("文件内容异常") }
             stage = "Dots 记忆"
             guard let dots = test.chats.first(where:{$0.id=="dots"}) else { throw APIError("没有 Dots") }
+            let ordinary = test.current
+            test.draft = "未发送草稿"
             test.select(dots)
             try await wait { test.readyForInput }
             test.draft = "记住我喜欢蓝色"
@@ -59,6 +61,12 @@ import Foundation
             struct Profile: Decodable { var memory: String }
             let profile: Profile = try await api.get("/dots")
             guard profile.memory.contains("蓝色") else { throw APIError("记忆未更新") }
+            stage = "切换会话时立即还原草稿和消息"
+            test.select(ordinary)
+            guard test.draft == "未发送草稿", test.messages.last?.text == "已确认" else {
+                throw APIError("会话缓存或草稿不匹配")
+            }
+            try await wait { test.readyForInput }
             stage = "解除配对"
             test.disconnect()
             let _: Ack = try await api.post("/logout",[String:String]())
