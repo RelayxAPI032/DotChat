@@ -1,0 +1,39 @@
+name: DotChat
+options:
+  deploymentTarget:
+    iOS: "26.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  DotChat:
+    type: application
+    platform: iOS
+    sources:
+      - path: DotChat
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.dotchat.mobile
+        PRODUCT_NAME: DotChat
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+schemes:
+  DotChat:
+    build:
+      targets:
+        DotChat: all
+    run:
+      config: Debug
+    archive:
+      config: Release

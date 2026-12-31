@@ -1,0 +1,165 @@
+name: DotChat
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      screenshots:
+        description: Capture light and dark launch screenshots in an iOS 26 simulator
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  server:
+    name: Linux server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  ios:
+    name: iPhone IPA
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          developer="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          apps = Path('/Applications').glob('Xcode_26*.app')
+          matches = [p for p in apps if re.fullmatch(r'Xcode_26(?:\.\d+)*\.app', p.name)]
+          chosen = max(matches, key=lambda p: tuple(map(int, p.stem.split('_')[1].split('.'))))
+          print(chosen / 'Contents/Developer')
+          PY
+          )"
+          test -x "$developer/usr/bin/xcodebuild"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+      - name: Install XcodeGen 2.49.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 120 -o xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          echo "$PWD/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Compile and package unsigned arm64 IPA
+        run: bash ios/build.sh
+      - name: Upload IPA and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DotChat-unsigned
+          path: |
+            ios/build/Unsigned/*.ipa
+            ios/build/Unsigned/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Launch DotChat on iPhone simulator
+        if: inputs.screenshots
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          device="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          options = []
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              if ".iOS-26-" not in runtime:
+                  continue
+              version = tuple(map(int, re.findall("[0-9]+", runtime)))
+              for item in devices:
+                  if item["name"].startswith("iPhone "):
+                      options.append((version, item["name"] == "iPhone 17 Pro", item["udid"]))
+          if not options:
+              sys.exit("No iPhone with an iOS 26 runtime is available")
+          print(max(options)[2])
+          ')"
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild -project DotChat.xcodeproj -scheme DotChat \
+            -configuration Debug -sdk iphonesimulator -destination "id=$device" \
+            -derivedDataPath build/Simulator build
+          app="build/Simulator/Build/Products/Debug-iphonesimulator/DotChat.app"
+          bundle="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+          xcrun simctl install "$device" "$app"
+          mkdir -p build/Screenshots
+          for mode in light dark; do
+            xcrun simctl ui "$device" appearance "$mode"
+            launch=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" \
+              -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
+            echo "$launch"
+            sleep 4
+            kill -0 "${launch##* }"
+            xcrun simctl io "$device" screenshot "build/Screenshots/$mode.png"
+            xcrun simctl launch --terminate-running-process "$device" "$bundle" -previewChat -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+            sleep 3
+            xcrun simctl io "$device" screenshot "build/Screenshots/chat-$mode.png"
+          done
+      - name: Upload light and dark screenshots
+        if: inputs.screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DotChat-screenshots
+          path: ios/build/Screenshots/*.png
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish versioned IPA
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [server, ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DotChat-unsigned
+          path: dist
+      - name: Verify checksum and release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          tag="$GITHUB_REF_NAME"
+          ipa="DotChat-$tag-unsigned.ipa"
+          test -s "$ipa"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$ipa" SHA256SUMS.txt --clobber
+          else
+            flags=()
+            if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$tag" --verify-tag --title "DotChat $tag" \
+              --notes "适用于 iOS 26 及以上的 iPhone。下载 IPA 后请自行签名安装。SHA256SUMS.txt 用于校验下载文件。" \
+              "${flags[@]}" "$ipa" SHA256SUMS.txt
+          fi

@@ -1,0 +1,103 @@
+# 在 Linux 上部署 DotChat
+
+使用已经配置好 Codex 和模型提供方的普通 Linux 账号。DotChat 以该账号启动 Codex app-server，在本机监听 `127.0.0.1:8787`。由同机 Caddy 提供 HTTPS 和 WebSocket。请勿公开 8787 端口，也不要把提供方密钥发给手机。
+
+## 1. 安装用户服务
+
+准备 Bash、GNU coreutils、flock、curl、用户级 systemd、Node.js 24.12 或更高的 24.x 版本、npm 和 Codex。用该账号登录，在仓库根目录执行以下命令。安装脚本无需 sudo。
+
+```bash
+node --version
+npm --version
+codex --version
+codex app-server --help
+systemctl --user status
+bash deploy/install.sh
+systemctl --user status dotchat.service --no-pager
+curl -fsS http://127.0.0.1:8787/health
+```
+
+脚本把源码复制到独立版本目录，运行 `npm ci --include=dev`、`npm run build` 和编译后的测试。通过后安装 [用户服务](../deploy/dotchat.service)，执行 `node dist/src/main.js` 并检查本机健康接口。若 Codex 不在 PATH 中，安装和更新时在命令前加 `CODEX_BIN=/绝对路径/codex`。脚本会记录本次使用的 Node 与 Codex 路径，切换 Node 版本后请重新运行更新脚本。
+
+若需开机自启并在退出登录后继续运行，可由管理员执行 `sudo loginctl enable-linger "$(id -un)"`，其中用户名应为运行 DotChat 的账号。用 `loginctl show-user "$(id -un)" -p Linger` 核对。
+
+## 2. 配置数据与项目
+
+服务目录为 `~/.local/share/dotchat/server`，其 `data` 链接到持久目录 `~/.local/share/dotchat/data`。安装不会导入仓库里的本地数据。修改 [配置示例](../deploy/server.env.example) 对应的本机文件 `~/.config/dotchat/server.env`，每行一个变量。路径写绝对路径，避免使用 `~` 或 `$HOME`。
+
+| 变量 | 默认值与用途 |
+| --- | --- |
+| `PORT` | `8787`。修改时同步更新 Caddy 和检查命令 |
+| `DOTCHAT_DATA` | 服务工作目录下的 `data`，保存授权、对话和 Dots 数据 |
+| `DOTCHAT_PROJECTS` | 数据目录下的 `projects.json`。默认文件可省略，显式指定的文件必须存在 |
+| `DOTCHAT_MODELS` | 可选，使用逗号分隔的实际模型 ID |
+| `CODEX_BIN` | 默认 `codex`，脚本会解析为绝对路径，可在配置中覆盖 |
+
+首次可不配置项目。需要访问工作区时，按以下格式创建 `~/.local/share/dotchat/data/projects.json`，替换为该用户有权访问的真实项目目录。
+
+```json
+[
+  { "id": "demo", "name": "示例项目", "root": "/srv/projects/demo", "writable": false }
+]
+```
+
+使用唯一且稳定的项目 ID。优先只读，确认需要修改文件后再设为 `true`。避免把用户主目录、密钥目录、DotChat 数据目录或它们的上级目录设为项目。只向可信设备授权。配置改动后运行 `systemctl --user restart dotchat.service`。
+
+## 3. 接入 HTTPS
+
+将域名解析到服务器，放行 TCP 80、443。安装 Caddy 2 后，把 [Caddyfile](../deploy/Caddyfile) 中的站点块合并到 `/etc/caddy/Caddyfile`，把下列所有 `example.org` 换成自己的域名。保留已有站点。代理覆盖整个域名，包括 `/events` 的 WebSocket 升级。避免记录含搜索内容、文件路径或凭据的请求。
+
+```bash
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl enable --now caddy
+sudo systemctl reload caddy
+curl -fsS https://example.org/health
+curl -sS -o /dev/null -w '%{http_code}\n' https://example.org/state
+```
+
+健康检查应成功，未携带授权的 `/state` 应返回 `401`。手机应能通过受信任证书访问同一域名。
+
+## 4. 配对与撤销
+
+用服务账号在已安装的服务目录执行。若自定义了 `DOTCHAT_DATA`，请先在当前终端用 `export DOTCHAT_DATA=/实际数据目录` 设置相同路径，后续所有配对和撤销命令都要沿用。默认配置下请先 `unset DOTCHAT_DATA`，避免读错数据库。
+
+```bash
+cd "$HOME/.local/share/dotchat/server"
+npm run pair -- https://example.org
+```
+
+用 iPhone 扫码或输入 HTTPS 地址与配对码。地址不带子路径、参数或账号。配对码 10 分钟内有效，只能使用一次，重新生成会使旧码失效。保护终端输出，勿分享二维码、配对码或设备令牌。在手机发送一条消息并检查实时回复，确认 Codex 和 WebSocket 均可用。
+
+```bash
+npm run pair -- --list
+npm run pair -- --revoke 设备ID
+```
+
+设备丢失且无法确认 ID 时，`npm run pair -- --revoke-all` 会撤销全部授权及未使用的配对码。可重启服务以断开现有连接。
+
+## 5. 备份、更新与排障
+
+等待当前任务结束。升级前先停止服务，完整备份数据目录和配置，随后重新启动。以下示例使用默认目录，备份包含私密数据，请妥善保管。
+
+```bash
+(
+  set -eu
+  umask 077
+  backup=$(mktemp -d "$HOME/dotchat-backup.XXXXXXXX")
+  systemctl --user stop dotchat.service
+  trap 'systemctl --user start dotchat.service' EXIT
+  cp -a "$HOME/.local/share/dotchat/data" "$HOME/.config/dotchat" "$backup/"
+  printf '备份保存在 %s\n' "$backup"
+)
+```
+
+确认备份成功后，在新版仓库根目录运行 `bash deploy/update.sh`。脚本保留配置和旧版本，构建或测试失败时不切换。若新版启动失败，会尝试恢复旧程序和服务单元，数据不会自动回滚。再次检查公网健康接口和手机收发。更新后重新进入服务目录再执行配对命令。
+
+```bash
+systemctl --user status dotchat.service --no-pager
+journalctl --user -u dotchat.service -n 60 --no-pager
+systemctl --user reset-failed dotchat.service
+systemctl --user restart dotchat.service
+```
+
+先在本地查看状态和日志，修复配置后再执行最后两行。遇到 502，先确认本机健康接口和代理端口。若能配对但无法收到回复，检查 Codex 的账号、模型以及用户服务是否具备提供方需要的环境变量。systemd 不会自动执行交互终端的启动脚本。敏感配置留在服务端，切勿提交数据库、日志、密钥或备份。

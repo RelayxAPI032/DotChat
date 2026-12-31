@@ -1,0 +1,79 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import type { Mode } from './types.js';
+
+export interface Chat {
+  id:string; title:string; projectId:string; pinned:boolean; archived:boolean; updated:number;
+  status:string; mode:Mode; model:string; effort:string;
+}
+export interface Message {
+  id:string; role:string; text:string; created:number; tools:string[]; diff:string; usage:string;
+  proposal?:string; approvals:{id:string;text:string}[]; files:string[];
+}
+export function chat(id:string, title:string):Chat {
+  return {id,title,projectId:'',pinned:false,archived:false,updated:Date.now(),status:'idle',mode:'read-only',model:'',effort:''};
+}
+export function message(role:string, text:string, id:string=randomUUID()):Message {
+  return {id,role,text,created:Date.now(),tools:[],diff:'',usage:'',approvals:[],files:[]};
+}
+export class Database {
+  db: DatabaseSync;
+  constructor(dataDir:string) {
+    this.db=new DatabaseSync(join(dataDir,'chat.sqlite'));
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, header TEXT NOT NULL, thread TEXT UNIQUE);
+      CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, content TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS by_chat ON messages(chat,seq);
+      CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,chat TEXT NOT NULL);
+    `);
+    if (!this.get('dots')) this.save(chat('dots','Dots'));
+    for(const c of this.list()) {
+      if(!['running','approval'].includes(c.status)) continue;
+      this.transaction(()=>{
+        c.status='interrupted';
+        this.save(c);
+        const last=this.page(c.id).messages.at(-1);
+        if(last?.role==='assistant') {
+          last.approvals=[];
+          last.text+='\n\n服务重启，任务已中断。请先核对已完成的操作。';
+          this.put(c.id,last);
+        }
+      });
+    }
+  }
+  transaction<T>(fn:()=>T):T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const result=fn(); this.db.exec('COMMIT'); return result; }
+    catch(e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  list(q=''):Chat[] {
+    const stmt = q ? this.db.prepare(`SELECT header FROM chats WHERE instr(lower(json_extract(header,'$.title')),lower(?)) OR id IN (SELECT chat FROM messages WHERE instr(lower(json_extract(content,'$.text')),lower(?)))`) : this.db.prepare('SELECT header FROM chats');
+    return stmt.all(...(q?[q,q]:[])).map(row=>JSON.parse(String(row.header)) as Chat)
+      .sort((a,b)=>Number(b.pinned)-Number(a.pinned)||b.updated-a.updated);
+  }
+  get(id:string):Chat|undefined {
+    const row=this.db.prepare('SELECT header FROM chats WHERE id=?').get(id);
+    return row && JSON.parse(String(row.header));
+  }
+  save(c:Chat) {
+    this.db.prepare('INSERT INTO chats(id,header) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET header=excluded.header').run(c.id,JSON.stringify(c));
+  }
+  remove(id:string) { this.db.prepare('DELETE FROM chats WHERE id=?').run(id); }
+  thread(id:string) { return this.db.prepare('SELECT thread FROM chats WHERE id=?').get(id)?.thread as string|undefined|null; }
+  findThread(thread:string) { return this.db.prepare('SELECT id FROM chats WHERE thread=?').get(thread)?.id as string|undefined; }
+  link(id:string,thread:string|null) { this.db.prepare('UPDATE chats SET thread=? WHERE id=?').run(thread,id); }
+  owner(request:string) { return this.db.prepare('SELECT chat FROM requests WHERE id=?').get(request)?.chat; }
+  claim(request:string,id:string) { this.db.prepare('INSERT INTO requests VALUES(?,?)').run(request,id); }
+  put(id:string,m:Message) {
+    this.db.prepare('INSERT INTO messages(id,chat,content) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET content=excluded.content WHERE chat=excluded.chat').run(m.id,id,JSON.stringify(m));
+  }
+  page(id:string,before?:string) {
+    const rows=this.db.prepare('SELECT content FROM messages WHERE chat=? AND seq < COALESCE((SELECT seq FROM messages WHERE chat=? AND id=?),9223372036854775807) ORDER BY seq DESC LIMIT 51').all(id,id,before??'');
+    return {messages:rows.slice(0,50).reverse().map(row=>JSON.parse(String(row.content)) as Message),more:rows.length>50};
+  }
+  close(){ this.db.close(); }
+}

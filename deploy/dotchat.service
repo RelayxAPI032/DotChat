@@ -1,0 +1,20 @@
+[Unit]
+Description=DotChat for the current Codex user
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/dotchat/server
+EnvironmentFile=%h/.local/share/dotchat/server/runtime.env
+EnvironmentFile=%h/.config/dotchat/server.env
+ExecStart=/usr/bin/env node dist/src/main.js
+ExecStartPost=/bin/bash ./health.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=45
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

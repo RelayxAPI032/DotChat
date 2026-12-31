@@ -1,0 +1,123 @@
+import Fastify from 'fastify';
+import ws from '@fastify/websocket';
+import type {WebSocket} from 'ws';
+import {mkdirSync, realpathSync, statSync} from 'node:fs';
+import {resolve,sep, isAbsolute, parse} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {z} from 'zod';
+import {Auth} from './auth.js';
+import {Database,chat,message} from './database.js';
+import {fileRoutes,type Project} from './files.js';
+import {Turns,idSchema,fail} from './turns.js';
+import type {CodexEngine} from './types.js';
+
+export async function createApp(dataDir:string,engine:CodexEngine,config:unknown=[],models:string[]=[]){
+  mkdirSync(dataDir,{recursive:true,mode:0o700});
+  const dir=realpathSync(dataDir);
+  const roots=new Set([dir]), ids=new Set<string>();
+  const projects:Project[]=z.array(z.object({id:z.string().min(1).max(128),name:z.string().min(1),
+    root:z.string().refine(isAbsolute),writable:z.boolean().default(false)})).parse(config);
+  for(const p of projects){
+    p.root=realpathSync(p.root);
+    if(!statSync(p.root).isDirectory()||p.root===parse(p.root).root||ids.has(p.id)||
+      [...roots].some(r=>r===p.root||r.startsWith(p.root+sep)||p.root.startsWith(r+sep)))throw Error('项目目录不可重叠或包含应用数据，项目 ID 必须唯一');
+    roots.add(p.root); ids.add(p.id);
+  }
+  const app=Fastify({bodyLimit:18*1024*1024});
+  const auth=new Auth(dir);
+  const db=new Database(dir);
+  auth.register(app);
+  await app.register(ws,{options:{maxPayload:1024}});
+  app.setErrorHandler((err:Error & {statusCode?:number},_,reply)=>{
+    if(err instanceof z.ZodError)return reply.code(400).send({message:'请求参数有误，请检查消息和附件'});
+    const code=err.statusCode??500;
+    reply.code(code).send({message:code>=500?'服务暂时不可用，请检查服务器配置':err.message});
+  });
+  let seq=0;
+  const clients=new Map<WebSocket,string>();
+  function push(event:object) {
+    const packet=JSON.stringify({...event,seq:++seq});
+    for(const [client,bearer] of clients){
+      if(!auth.valid(bearer))client.close(1008);
+      else if(client.bufferedAmount>4*1024*1024)client.terminate();
+      else if(client.readyState===1)client.send(packet);
+    }
+  }
+  const turns=new Turns(dir,db,engine,projects,push);
+  const heartbeat=setInterval(()=>{
+    for(const [client,bearer] of clients){
+      if(!auth.valid(bearer))client.close(1008);
+      else if(client.readyState===1)client.ping();
+    }
+  },20000);
+  heartbeat.unref();
+  app.get('/events',{websocket:true},(client,req)=>{
+    clients.set(client,req.headers.authorization!);
+    client.on('close',()=>clients.delete(client));
+    client.send(JSON.stringify({type:'ready',seq}));
+  });
+  app.addHook('onClose',async()=>{clearInterval(heartbeat);await turns.close()});
+  const ok={ok:true};
+  app.get('/health',async()=>ok);
+  app.get('/state',async()=>({projects:projects.map(({id,name,writable})=>({id,name,writable})),chats:db.list(),seq}));
+  app.get('/models',async()=>models.length?models.map(id=>({id,efforts:['low','medium','high','xhigh']})):engine.models());
+  app.get('/search',async req=>db.list(z.object({q:z.string().max(150)}).parse(req.query).q));
+  app.get('/messages',async req=>{
+    const {id,before}=z.object({id:idSchema,before:z.string().optional()}).parse(req.query);
+    turns.active.get(id)?.flush();
+    return {...db.page(id,before),seq};
+  });
+  app.post('/send',async req=>{await turns.submit(req.body);return ok});
+  app.post('/stop',async req=>{
+    const {id}=z.object({id:idSchema}).parse(req.body);
+    const run=turns.active.get(id);
+    if(run)await engine.interrupt(run.runId);
+    else if(turns.busy(id))fail(409,'附件处理中，请稍后重试');
+    return ok;
+  });
+  app.post('/approve',async req=>{
+    const {id,approvalId,allow}=z.object({id:idSchema,approvalId:z.string(),allow:z.boolean()}).parse(req.body);
+    await turns.approve(id,approvalId,allow);
+    return ok;
+  });
+  app.post('/chat',async req=>{
+    const {id,delete:remove,...fields}=z.object({id:idSchema,title:z.string().trim().min(1).max(180).optional(),pinned:z.boolean().optional(),
+      archived:z.boolean().optional(),delete:z.boolean().optional(),projectId:z.string().optional()}).parse(req.body);
+    const c=db.get(id)??fail(404,'对话不存在');
+    if(turns.busy(id))fail(409,'请等本轮对话结束后再操作');
+    if(id==='dots'&&(remove||fields.archived||fields.title&&fields.title!=='Dots'))fail(400,'Dots 为固定对话');
+    if(remove){db.remove(id);push({type:'delete',chatId:id});return ok;}
+    if(fields.projectId!=null&&fields.projectId!==c.projectId){
+      turns.project(fields.projectId); db.link(id,null);c.mode='read-only';
+    }
+    Object.assign(c,fields);
+    turns.header(c);
+    return ok;
+  });
+  async function history(){
+    return (await engine.history()).flatMap(t=>{
+      const p=projects.find(p=>p.root===resolve(t.cwd));
+      return p?[{id:t.id,title:t.title,projectId:p.id}]:[];
+    });
+  }
+  app.get('/history',history);
+  app.post('/import',async req=>{
+    const {id}=z.object({id:z.string().min(1)}).parse(req.body);
+    const t=(await history()).find(t=>t.id===id)??fail(403,'会话未授权或正在运行');
+    const found=db.findThread(id);
+    if(found)return db.get(found);
+    const rows=await engine.read(id);
+    const existing=db.findThread(id);
+    if(existing)return db.get(existing);
+    const c={...chat(randomUUID(),t.title),projectId:t.projectId};
+    db.transaction(()=>{
+      db.save(c);db.link(c.id,id);
+      for(const r of rows)db.put(c.id,message(r.role,r.text));
+    });
+    push({type:'chat',chatId:c.id,chat:c});
+    return c;
+  });
+  turns.dots.routes(app);
+  fileRoutes(app,projects);
+  return {app,auth,turns};
+}

@@ -1,0 +1,4 @@
+# 替换为指向服务器的域名。端口须与 server.env 一致。
+example.org {
+	reverse_proxy 127.0.0.1:8787
+}

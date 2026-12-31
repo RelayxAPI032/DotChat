@@ -1,0 +1,113 @@
+import {test,type TestContext} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,mkdir,realpath} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
+import {createApp} from '../src/app.js';
+import {Database,chat,message} from '../src/database.js';
+import type {CodexEngine,RunInput} from '../src/types.js';
+
+async function setup(t:TestContext){
+ const root=await realpath(await mkdtemp(join(tmpdir(),'dotchat-app-')));
+ const project=join(root,'project');
+ await mkdir(project);
+ const runs:RunInput[]=[];
+ let end=()=>{};
+ let cancel=()=>{};
+ const engine:CodexEngine={
+   async run(input,emit){
+     runs.push(input);
+     emit({type:'thread',threadId:input.threadId??randomUUID()});
+     emit({type:'delta',text:'第一段'});
+     if(input.prompt==='审批')emit({type:'approval',id:'key',text:'测试'});
+     await new Promise<void>((resolve,reject)=>{
+       end=resolve;
+       cancel=()=>reject(Object.assign(Error('取消'),{name:'AbortError'}));
+     });
+     emit({type:'delta',text:'完成'});
+     emit({type:'diff',text:'+ one'});
+   },
+   async interrupt(){cancel()},async approve(){end()},close(){cancel()},
+   async models(){return []},
+   async history(){return [{id:'allowed',title:'导入',cwd:project},{id:'hidden',title:'隐藏',cwd:root}]},
+   async read(id){assert.equal(id,'allowed');return [{role:'user',text:'导入测试'}]}
+ };
+ const {app,auth,turns}=await createApp(join(root,'data'),engine,[{id:'p',root:project,name:'项目',writable:true}]);
+ t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true})});
+ await app.ready();
+ const pair=await app.inject({method:'POST',url:'/pair',payload:{code:auth.issue()}});
+ const headers={authorization:'Bearer '+pair.json().token};
+ const get=(url:string)=>app.inject({url,headers});
+ const post=(url:string,payload:object)=>app.inject({method:'POST',url,payload,headers});
+ const send={id:randomUUID(),requestId:randomUUID(),text:'示例',projectId:'p',mode:'workspace-write'};
+ return {get,post,app,headers,send,runs,turns,finish:()=>end()};
+}
+test('authenticated streaming, disconnect, idempotence, resume and stop',async t=>{
+ const {get,post,app,headers,send,runs,finish}=await setup(t);
+ await assert.rejects(app.injectWS('/events'),/401/);
+ const socket=await app.injectWS('/events',{headers});
+ const frames:string[]=[];
+ socket.on('message',data=>frames.push(JSON.parse(data.toString()).type));
+ assert.equal((await post('/send',send)).statusCode,200);
+ await delay(20);
+ assert.ok(frames.includes('delta'));
+ socket.terminate();
+ assert.equal((await post('/send',send)).statusCode,200);
+ assert.equal((await post('/send',{...send,id:randomUUID(),requestId:randomUUID()})).statusCode,409);
+ assert.equal(runs.length,1);
+ finish();
+ await delay(10);
+ const page=(await get('/messages?id='+send.id)).json();
+ assert.equal(page.messages.length,2);
+ assert.equal(page.messages[1].text,'第一段完成');
+ assert.equal(page.messages[1].diff,'+ one');
+ assert.equal((await post('/send',{...send,requestId:randomUUID()})).statusCode,200);
+ assert.ok(runs[1].threadId);
+ await post('/stop',{id:send.id});
+ assert.equal((await get('/search?q='+encodeURIComponent('第一段'))).json()[0].status,'stopped');
+ await post('/logout',{});
+ assert.equal((await get('/state')).statusCode,401);
+});
+test('approval snapshot, project access and history filtering',async t=>{
+ const {get,post,send}=await setup(t);
+ assert.equal((await post('/send',{...send,projectId:'missing'})).statusCode,403);
+ assert.equal((await post('/send',{...send,text:'审批'})).statusCode,200);
+ const page=(await get('/messages?id='+send.id)).json();
+ assert.equal(page.messages[1].approvals[0].id,'key');
+ const accept={id:send.id,approvalId:'key',allow:true};
+ assert.equal((await post('/approve',accept)).statusCode,200);
+ assert.equal((await post('/approve',accept)).statusCode,409);
+ assert.equal((await get('/history')).json().length,1);
+ assert.equal((await post('/import',{id:'hidden'})).statusCode,403);
+ const imported=(await post('/import',{id:'allowed'})).json();
+ assert.equal(imported.projectId,'p');
+ assert.equal((await get('/messages?id='+imported.id)).json().messages[0].text,'导入测试');
+});
+test('Dots memory confirmed in chat skips model, protected Dots deletion',async t=>{
+ const {post,get,runs}=await setup(t);
+ const response=await post('/send',{id:'dots',text:'记住我喜欢蓝色',requestId:randomUUID()});
+ assert.equal(response.statusCode,200);
+ const {id}=JSON.parse((await get('/messages?id=dots')).json().messages[1].proposal);
+ assert.equal(runs.length,0);
+ assert.equal((await post('/dots/confirm',{id,accept:true})).statusCode,200);
+ assert.match((await get('/dots')).json().memory,/蓝色/);
+ assert.equal((await post('/chat',{id:'dots',delete:true})).statusCode,400);
+});
+test('restart clears stale approval and page cursors do not duplicate rows',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'dotchat-pager-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ let db=new Database(dir);
+ const c=chat(randomUUID(),'分页');
+ c.status='approval';
+ db.save(c);
+ for(let i=0;i<53;i++)db.put(c.id,message('assistant',String(i)));
+ db.close();
+ db=new Database(dir);
+ const page=db.page(c.id);
+ assert.equal(page.messages.length,50);
+ assert.equal(db.get(c.id)?.status,'interrupted');
+ assert.deepEqual(db.page(c.id,page.messages[0].id).messages.map(m=>m.text),['0','1','2']);
+ db.close();
+});

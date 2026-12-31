@@ -1,0 +1,19 @@
+export type Mode = 'read-only' | 'workspace-write';
+export interface RunInput {
+ id:string; threadId?:string; cwd:string; mode:Mode; model?:string; effort?:string;
+ prompt:string; images:string[]; instructions?:string;
+}
+export type EngineEvent =
+ | {type:'thread';threadId:string}
+ | {type:'delta'|'diff'|'tool';text:string}
+ | {type:'approval';id:string;text:string}
+ | {type:'usage';text:string};
+export interface CodexEngine {
+ run(input:RunInput, emit:(event:EngineEvent)=>void):Promise<void>;
+ interrupt(id:string):Promise<void>;
+ approve(id:string, approvalId:string, allow:boolean):Promise<void>;
+ models():Promise<{id:string;efforts:string[]}[]>;
+ history():Promise<{id:string;title:string;cwd:string}[]>;
+ read(threadId:string):Promise<{role:string;text:string}[]>;
+ close():void;
+}

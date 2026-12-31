@@ -1,0 +1,52 @@
+import Foundation
+
+struct Project: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var writable: Bool
+}
+struct Ack: Codable, Sendable { var ok: Bool }
+struct ModelOption: Codable, Identifiable, Sendable { var id: String; var efforts: [String] }
+struct Chat: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var projectId = ""
+    var pinned = false
+    var archived = false
+    var updated: Int64 = 0
+    var status = "idle"
+    var mode = "read-only"
+    var model = ""
+    var effort = ""
+    var busy: Bool { status == "running" || status == "approval" }
+}
+struct Message: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var role: String
+    var text: String
+    var created: Int64
+    var tools: [String] = []
+    var diff = ""
+    var usage = ""
+    var proposal: String?
+    var approvals: [Approval] = []
+    var files: [String] = []
+}
+struct Approval: Codable, Identifiable, Equatable, Sendable { var id: String; var text: String }
+struct Attachment: Codable, Hashable, Sendable {
+    var name: String
+    var path: String?
+    var data: String?
+}
+struct RemoteThread: Codable, Identifiable, Sendable { var id: String; var title: String; var projectId: String }
+struct Snapshot: Codable, Sendable { var projects: [Project]; var chats: [Chat] }
+struct Page: Codable, Sendable { var messages: [Message]; var more: Bool; var seq: Int }
+struct Frame: Codable, Sendable {
+    var seq: Int
+    var type: String
+    var chatId: String?
+    var message: Message?
+    var messageId: String?
+    var text: String?
+    var chat: Chat?
+}

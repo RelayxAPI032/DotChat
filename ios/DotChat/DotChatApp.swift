@@ -1,0 +1,231 @@
+import SwiftUI
+
+@main struct DotChatApp: App {
+    @State private var store = Store(api: API.load() ?? API(url: URL(string: "https://example.invalid")!, token: ""))
+    @AppStorage("appearance") private var appearance = "auto"
+    @Environment(\.scenePhase) private var phase
+    var body: some Scene {
+        WindowGroup {
+            Home(store: store) { api in
+                let old = store
+                old.disconnect()
+                old.clearCache()
+                let fresh = Store(api: api ?? API(url: URL(string:"https://example.invalid")!,token:""))
+                if api != nil && old.api.token.isEmpty {
+                    fresh.draft = old.draft
+                    fresh.attachments = old.attachments
+                }
+                store = fresh
+            }
+            .id(ObjectIdentifier(store))
+            .preferredColorScheme(appearance == "auto" ? nil : (appearance == "light" ? .light : .dark))
+            .onAppear {
+                #if DEBUG
+                if CommandLine.arguments.contains("-previewChat") {
+                    store.current.title = "项目检查"
+                    store.messages = [
+                        Message(id:"a",role:"user",text:"帮我看看今天的项目改动。",created:0),
+                        Message(id:"b",role:"assistant",text:"今天主要改进了消息同步。切换网络后，客户端会从上次读到的位置继续显示回复。\n\n**已完成的检查**\n\n- 重连后能继续对话\n- 重复发送只执行一次\n- 已通过文件权限测试",created:1,tools:["读取项目记录","运行测试"],diff:"+ resumeConversation()")
+                    ]
+                    return
+                }
+                #endif
+                store.start()
+            }
+            .onChange(of: phase) { _, p in
+                if p == .background { store.disconnect() }
+                if p == .active { store.start() }
+            }
+        }
+    }
+}
+
+enum Panel: String, Identifiable {
+    case pair, settings, files, dots, projects, history
+    var id: String { rawValue }
+}
+
+private struct Home: View {
+    @Bindable var store: Store
+    let connect: (API?) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var open = false
+    @GestureState private var movement: CGFloat = 0
+    @State private var panel: Panel?
+    @State private var loggingOut = false
+    @AppStorage("appearance") private var appearance = "auto"
+    private var unpaired: Bool { store.api.token.isEmpty }
+    private var dots: Bool { store.current.id == "dots" }
+    private func reveal(_ value: Bool) {
+        withAnimation(reduced ? nil : .smooth(duration: 0.29)) { open = value }
+    }
+    private func show(_ target: Panel) {
+        reveal(false)
+        panel = unpaired && target != .settings ? .pair : target
+    }
+    var body: some View {
+        GeometryReader { geo in
+            let width = min(360, geo.size.width * 0.85)
+            let x = max(0,min(width,(open ? width : 0) + movement))
+            ZStack(alignment: .leading) {
+                Sidebar(store:store, close:{ reveal(false) }, show:show)
+                    .frame(width:width)
+                    .offset(x:x-width)
+                    .accessibilityHidden(!open)
+                chat
+                    .overlay {
+                        if x > 0 {
+                            Color.black.opacity(0.21 * x / width).ignoresSafeArea()
+                                .onTapGesture { reveal(false) }
+                        }
+                    }
+                    .offset(x:x)
+                    .accessibilityHidden(open)
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 16)
+                .updating($movement) { v, drag, _ in
+                    if (open || v.startLocation.x < 32) && abs(v.translation.width) > abs(v.translation.height) * 1.5 {
+                        drag = v.translation.width
+                    }
+                }.onEnded { v in
+                    guard (open || v.startLocation.x < 32), abs(v.translation.width) > abs(v.translation.height)*1.5 else { return }
+                    reveal((open ? width : 0) + v.predictedEndTranslation.width > width/2)
+                })
+        }
+        .sheet(item:$panel) { target in
+            switch target {
+            case .pair: PairingView { api in panel = nil; connect(api) }
+            case .files: FileBrowser(api:store.api,projects:store.projects) { project,path in
+                store.attach(project,path:path); panel = nil
+            }
+            case .dots: DotsSettings(api:store.api)
+            case .history: ImportList(store:store)
+            case .settings, .projects: options(target)
+            }
+        }
+        .alert("提示", isPresented:Binding(get:{store.error != nil},set:{if !$0 { store.error = nil }})) {
+            Button("好",role:.cancel) {}
+        } message: { Text(store.error ?? "") }
+    }
+
+    private var chat: some View {
+        NavigationStack {
+            Transcript(store:store)
+                .safeAreaInset(edge:.bottom,spacing:0) {
+                    Composer(store:store,showFiles:{ show(.files) },showProjects:{ show(.projects) },requestPairing:{ show(.pair) })
+                }
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement:.topBarLeading) {
+                        Button("侧边栏",systemImage:"line.3.horizontal") { reveal(true) }
+                    }
+                    ToolbarItem(placement:.principal) {
+                        Menu {
+                            modelControls
+                        } label: {
+                            VStack(spacing:2) {
+                                HStack(spacing:5) {
+                                    Text(dots ? "Dots" : store.current.model.isEmpty ? "Codex" : store.current.model)
+                                        .font(.headline).lineLimit(1)
+                                    Image(systemName:"chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                                }
+                                if !store.online {
+                                    Text(unpaired ? "连接服务器" : "正在重新连接").font(.caption2).foregroundStyle(.secondary)
+                                } else if let p = store.projects.first(where:{$0.id == store.current.projectId}) {
+                                    Text(p.name).lineLimit(1).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }.foregroundStyle(.primary)
+                        }
+                    }
+                    ToolbarItemGroup(placement:.topBarTrailing) {
+                        if dots {
+                            Button("Dots 设置",systemImage:"ellipsis") { show(.dots) }
+                        }
+                        Button("新对话",systemImage:"square.and.pencil") { store.newChat() }
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder private var modelControls: some View {
+        if unpaired {
+            Button("连接服务器",systemImage:"qrcode.viewfinder") { show(.pair) }
+        } else {
+            Picker("模型",selection:$store.current.model) {
+                Text("服务器默认").tag("")
+                ForEach(store.models) { model in Text(model.id).tag(model.id) }
+            }.onChange(of:store.current.model) { store.current.effort = "" }
+            Menu("推理强度") {
+                Picker("推理强度",selection:$store.current.effort) {
+                    Text("默认").tag("")
+                    ForEach(store.models.first(where:{$0.id == store.current.model})?.efforts ?? ["low","medium","high","xhigh"],id:\.self) {
+                        Text($0).tag($0)
+                    }
+                }
+            }
+            if store.projects.contains(where:{ $0.id == store.current.projectId && $0.writable }) {
+                Picker("项目权限",selection:$store.current.mode) {
+                    Text("只读").tag("read-only")
+                    Text("项目读写").tag("workspace-write")
+                }
+            }
+            Button("选择项目",systemImage:"folder") { show(.projects) }
+        }
+    }
+
+    private func options(_ target: Panel) -> some View {
+        NavigationStack {
+            Form {
+                if target == .settings {
+                    Section("外观") {
+                        Picker("主题",selection:$appearance) {
+                            Text("跟随系统").tag("auto")
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
+                        }.pickerStyle(.segmented)
+                    }
+                    Section("服务器") {
+                        if unpaired { Button("配对服务器") { panel = .pair } }
+                        else {
+                            LabeledContent("地址",value:store.api.url.host ?? "")
+                            LabeledContent("状态",value:store.online ? "在线" : "连接中")
+                            Button("解除配对",role:.destructive) { loggingOut = true }
+                        }
+                    }
+                    Section { LabeledContent("DotChat",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0") }
+                } else {
+                    Section {
+                        Button("独立工作区") { choose("") }
+                        ForEach(store.projects) { p in
+                            Button { choose(p.id) } label: {
+                                Label(p.name,systemImage:p.id == store.current.projectId ? "checkmark.circle.fill" : "folder")
+                            }
+                        }
+                    } footer: {
+                        Text(dots ? "切换目录会让 Dots 使用新的 Codex 上下文。长期记忆保留。" : "选择项目会打开新对话。读写权限可以在顶部模型菜单中开启。")
+                    }
+                }
+            }.navigationTitle(target == .settings ? "设置" : "项目")
+                .toolbar { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } }
+                .confirmationDialog("解除设备配对并清除本机缓存？",isPresented:$loggingOut,titleVisibility:.visible) {
+                    Button("解除配对",role:.destructive){
+                        let api = store.api
+                        Task { let _:Ack? = try? await api.post("/logout",[String:String]()) }
+                        API.clear()
+                        panel = nil
+                        connect(nil)
+                    }
+                }
+        }
+    }
+    private func choose(_ id:String) {
+        if dots {
+            var c = store.current
+            c.projectId = id
+            c.mode = "read-only"
+            store.attachments.removeAll { $0.path != nil }
+            store.edit(c)
+        } else { store.newChat(projectId:id) }
+        panel = nil
+    }
+}
