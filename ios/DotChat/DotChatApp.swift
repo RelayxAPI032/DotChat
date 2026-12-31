@@ -1,4 +1,56 @@
 import SwiftUI
+import UIKit
+
+@MainActor private final class AppearanceAnimator {
+    private var animator: UIViewPropertyAnimator?
+    private var overlays: [UIView] = []
+
+    func apply(_ appearance: String, animated: Bool = false, reduced: Bool = false) {
+        let style: UIUserInterfaceStyle = switch appearance {
+        case "light": .light
+        case "dark": .dark
+        default: .unspecified
+        }
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+            .flatMap(\.windows)
+            .filter { !$0.isHidden && $0.rootViewController != nil && $0.overrideUserInterfaceStyle != style }
+        guard !windows.isEmpty else { return }
+
+        // Capture the composited presentation, including any partially faded overlay.
+        let snapshots = windows.compactMap { window -> (UIWindow, UIView)? in
+            guard animated, let snapshot = window.snapshotView(afterScreenUpdates: false) else { return nil }
+            snapshot.frame = window.bounds
+            snapshot.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            snapshot.isUserInteractionEnabled = false
+            snapshot.accessibilityElementsHidden = true
+            return (window, snapshot)
+        }
+        animator?.stopAnimation(true)
+        clear()
+        for (window, snapshot) in snapshots {
+            overlays.append(snapshot)
+            window.addSubview(snapshot)
+        }
+        for window in windows { window.overrideUserInterfaceStyle = style }
+        guard !overlays.isEmpty else { return }
+        let fade = UIViewPropertyAnimator(duration: reduced ? 0.14 : 0.34, dampingRatio: 1) { [overlays] in
+            for snapshot in overlays { snapshot.alpha = 0 }
+        }
+        animator = fade
+        fade.addCompletion { [weak self, weak fade] _ in
+            guard let self, self.animator === fade else { return }
+            self.clear()
+        }
+        fade.startAnimation()
+    }
+
+    private func clear() {
+        overlays.forEach { $0.removeFromSuperview() }
+        overlays.removeAll()
+        animator = nil
+    }
+}
 
 @main struct DotChatApp: App {
     @State private var store = Store(api: API(url: URL(string: "https://example.invalid")!, token: ""))
@@ -8,6 +60,8 @@ import SwiftUI
     @State private var resetOnReturn = false
     @State private var homeGeneration = 0
     @AppStorage("appearance") private var appearance = "auto"
+    @State private var appearanceAnimator = AppearanceAnimator()
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
@@ -15,7 +69,10 @@ import SwiftUI
                 replaceDevice(api, restoringDevice: false)
             }
             .id(homeGeneration)
-            .preferredColorScheme(appearance == "auto" ? nil : (appearance == "light" ? .light : .dark))
+            .onAppear { appearanceAnimator.apply(appearance) }
+            .onChange(of: appearance) { _, value in
+                appearanceAnimator.apply(value, animated: true, reduced: reduced)
+            }
             .task {
                 guard restoring else {
                     if phase != .background { store.start() }
@@ -56,7 +113,10 @@ import SwiftUI
                     store.openFreshChat()
                     homeGeneration += 1
                 }
-                if p == .active { store.start() }
+                if p == .active {
+                    appearanceAnimator.apply(appearance)
+                    store.start()
+                }
             }
         }
     }
@@ -168,7 +228,7 @@ private struct Home: View {
     private func chooseTab(_ next: Destination) {
         guard tab != next else { return }
         editing = false
-        reveal(false)
+        open = false
         if next == .assistant && !dots {
             previous = store.current
             store.select(store.chats.first(where: { $0.id == "dots" }) ?? Chat(id:"dots",title:"Dot"))
@@ -179,56 +239,67 @@ private struct Home: View {
         }
         tab = next
     }
-    @Namespace private var tabNS
-    @GestureState private var scrub: CGFloat?
-    private var compactBar: some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 0) {
-                tabItem(.chats, "TabHome", 22, "聊天")
-                tabItem(.assistant, "TabDot", 24, store.dotName)
-                tabItem(.account, "TabApps", 21, "我的")
-            }
-            .padding(4)
-            .glassEffect(.regular, in: .capsule)
-            .contentShape(Capsule())
-            .simultaneousGesture(DragGesture(minimumDistance: 5)
-                .updating($scrub) { value, state, _ in
-                    state = min(184, max(40, value.location.x))
+    // Keep pointer-rate updates local to the bar, away from the transcript.
+    private struct CompactBar: View {
+        let tab: Destination
+        let dotName: String
+        let chooseTab: (Destination) -> Void
+        @Environment(\.accessibilityReduceMotion) private var reduced
+        @Environment(\.colorSchemeContrast) private var contrast
+        @GestureState private var scrub: CGFloat?
+        @State private var scrubTarget: Destination?
+        private var activeBarTab: Destination { scrubTarget ?? tab }
+
+        var body: some View {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 0) {
+                    tabItem(.chats, "TabHome", 22, "聊天")
+                    tabItem(.assistant, "TabDot", 24, dotName)
+                    tabItem(.account, "TabApps", 21, "我的")
                 }
-                .onChanged { value in scrubTo(value.location.x) }
-                .onEnded { value in scrubTo(value.location.x) })
-        }
-    }
-
-    private func scrubTo(_ x: CGFloat) {
-        let index = min(2, max(0, Int((x - 4) / 72)))
-        if let next = Destination(rawValue: index) {
-            withAnimation(reduced ? nil : .snappy(duration: 0.24)) { chooseTab(next) }
-        }
-    }
-
-    private func tabItem(_ destination: Destination, _ asset: String, _ size: CGFloat, _ label: String) -> some View {
-        let selected = tab == destination
-        return Button {
-            withAnimation(reduced ? nil : .snappy(duration: 0.26)) { chooseTab(destination) }
-        } label: {
-            Image(asset).renderingMode(.template).resizable().scaledToFit()
-                .frame(width: size, height: size)
-                .foregroundStyle(selected ? Color.primary : Color.secondary)
-                .frame(width: 72, height: 40)
-                .contentShape(Rectangle().inset(by: -2))
-        }
-        .buttonStyle(.plain)
-        .background {
-            if selected {
-                Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.21 : 0.09))
-                    .matchedGeometryEffect(id: "activeTab", in: tabNS)
-                    .offset(x: scrub.map { $0 - 40 - CGFloat(destination.rawValue) * 72 } ?? 0)
-                    .allowsHitTesting(false)
+                .background(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.21 : 0.09))
+                        .frame(width: 72, height: 40)
+                        .offset(x: scrub ?? CGFloat(activeBarTab.rawValue) * 72)
+                        .animation(reduced || scrub != nil ? nil : .snappy(duration: 0.24), value: activeBarTab)
+                        .animation(reduced || scrub != nil ? nil : .snappy(duration: 0.24), value: scrub == nil)
+                        .allowsHitTesting(false)
+                }
+                .padding(4)
+                .glassEffect(.regular, in: .capsule)
+                .contentShape(Capsule())
+                .highPriorityGesture(DragGesture(minimumDistance: 5)
+                    .updating($scrub) { value, state, _ in
+                        state = min(144, max(0, value.location.x - 40))
+                    }
+                    .onChanged { value in scrubTarget = slot(at: value.location.x) }
+                    .onEnded { value in
+                        chooseTab(slot(at: value.location.x))
+                        scrubTarget = nil
+                    })
+                .onChange(of: scrub == nil) { _, ended in
+                    if ended { scrubTarget = nil } // Also reset on gesture cancellation.
+                }
+                .sensoryFeedback(.selection, trigger: activeBarTab)
             }
         }
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+
+        private func slot(at x: CGFloat) -> Destination {
+            x < 76 ? .chats : x < 148 ? .assistant : .account
+        }
+
+        private func tabItem(_ destination: Destination, _ asset: String, _ size: CGFloat, _ label: String) -> some View {
+            Button { chooseTab(destination) } label: {
+                Image(asset).renderingMode(.template).resizable().scaledToFit()
+                    .frame(width: size, height: size)
+                    .foregroundStyle(activeBarTab == destination ? Color.primary : Color.secondary)
+                    .frame(width: 72, height: 40)
+                    .contentShape(Rectangle().inset(by: -2))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(tab == destination ? .isSelected : [])
+        }
     }
 
     private var dotHeader: some View {
@@ -254,11 +325,11 @@ private struct Home: View {
                 .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
                 .padding(.horizontal, 16)
                 Button { show(.dots) } label: {
-                    VStack(spacing: -10) {
+                    VStack(spacing: 4) {
                         Image("DotMascot").resizable().scaledToFit().frame(width: 54, height: 54).zIndex(1)
                         Text(store.dotName).font(.headline.weight(.semibold)).foregroundStyle(.primary)
                             .lineLimit(1).minimumScaleFactor(0.8)
-                            .padding(.horizontal, 16).padding(.vertical, 7)
+                            .padding(.horizontal, 22).padding(.vertical, 7).frame(minWidth: 74)
                             .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .animation(reduced ? nil : .snappy(duration: 0.25), value: store.dotName)
@@ -283,28 +354,31 @@ private struct Home: View {
                     .allowsHitTesting(open)
                     .accessibilityHidden(!open)
                 ZStack {
-                    conversation(false)
-                        .opacity(tab == .chats ? 1 : 0)
-                        .allowsHitTesting(tab == .chats)
-                        .accessibilityHidden(tab != .chats)
-                    conversation(true)
-                        .opacity(tab == .assistant ? 1 : 0)
-                        .allowsHitTesting(tab == .assistant)
-                        .accessibilityHidden(tab != .assistant)
+                    conversation(dots)
+                        .opacity(tab == .account ? 0 : 1)
+                        .allowsHitTesting(tab != .account)
+                        .accessibilityHidden(tab == .account)
                     options(.settings)
                         .opacity(tab == .account ? 1 : 0)
                         .allowsHitTesting(tab == .account)
                         .accessibilityHidden(tab != .account)
                 }
+                .transaction(value: tab) {
+                    $0.animation = nil
+                    $0.disablesAnimations = true
+                }
+                .transaction(value: store.current.id) {
+                    $0.animation = nil
+                    $0.disablesAnimations = true
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
+                .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+                .overlay(alignment: .bottom) {
                     if !editing {
-                        compactBar.padding(.top, 6).padding(.bottom, 2)
-                            .transition(reduced ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        CompactBar(tab: tab, dotName: store.dotName, chooseTab: chooseTab)
+                            .padding(.top, 2).padding(.bottom, geo.safeAreaInsets.bottom > 20 ? -8 : 4)
                     }
                 }
-                .animation(reduced ? nil : .snappy(duration: 0.22), value: editing)
-                .sensoryFeedback(.selection, trigger: tab)
                 .overlay {
                     if x > 0 {
                         Color(uiColor:.systemBackground).opacity(0.47 * x / width).ignoresSafeArea()
@@ -339,7 +413,7 @@ private struct Home: View {
                           !editing, !revoking else { return }
                     let direction = v.translation.width < 0 ? 1 : -1
                     if let next = Destination(rawValue:tab.rawValue+direction) {
-                        withAnimation(reduced ? nil : .snappy(duration:0.28)) { chooseTab(next) }
+                        chooseTab(next)
                     }
                 })
         }
@@ -416,16 +490,11 @@ private struct Home: View {
 
     private func conversation(_ assistant:Bool) -> some View {
         NavigationStack {
-            Group {
-                if assistant == dots {
-                    Transcript(store: store, systemInteraction: $viewingPhoto)
-                } else { Color.clear }
-            }
-            .frame(maxWidth:.infinity,maxHeight:.infinity)
-            .contentShape(Rectangle())
-            .onTapGesture { editing = false }
-            .safeAreaInset(edge:.bottom,spacing:0) {
-                if assistant == dots {
+            Transcript(store: store, systemInteraction: $viewingPhoto)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { editing = false }
+                .safeAreaInset(edge:.bottom,spacing:0) {
                     VStack(alignment:.leading,spacing:0) {
                         // Reserve space only on an empty page. Fading while typing never moves the composer.
                         if (assistant || store.current.updated == 0) && store.messages.isEmpty &&
@@ -438,18 +507,17 @@ private struct Home: View {
                                 .clipped()
                                 .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:showSuggestions)
                         }
-                        Composer(store:store,showFiles:{show(.files)},showProjects:{show(.projects)},
+                        Composer(store:store, active:tab != .account, showFiles:{show(.files)},showProjects:{show(.projects)},
                                  requestPairing:requestPairing,focus:$editing,systemInteraction:$systemInteraction)
                             .layoutPriority(1)
                     }
-                    .padding(.bottom, editing ? 0 : 58)
+                    .padding(.bottom, editing ? 0 : 50)
                     .animation(reduced ? nil : .snappy(duration: 0.22), value: editing)
                 }
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { if !assistant { conversationToolbar } }
-            .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
-            .overlay(alignment: .top) { if assistant { dotHeader } }
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { if !assistant { conversationToolbar } }
+                .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
+                .overlay(alignment: .top) { if assistant { dotHeader } }
         }
     }
 
@@ -507,10 +575,8 @@ private struct Home: View {
     }
 
     private func composeNew() {
-        withAnimation(reduced ? nil : .snappy(duration:0.28)) {
-            store.newChat()
-            reveal(false)
-        }
+        store.newChat()
+        reveal(false)
         editing = true
     }
 
@@ -584,6 +650,7 @@ private struct Home: View {
                             Text("浅色").tag("light")
                             Text("深色").tag("dark")
                         }.pickerStyle(.segmented)
+                        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: appearance)
                     }
                     Section("服务器") {
                         if unpaired { Button("配对服务器",systemImage:"qrcode.viewfinder") { show(.pair) } }
@@ -610,7 +677,7 @@ private struct Home: View {
                     }
                 }
             }
-                .contentMargins(.bottom, target == .settings ? 64 : 0, for: .scrollContent)
+                .contentMargins(.bottom, target == .settings ? 56 : 0, for: .scrollContent)
                 .navigationTitle(target == .settings ? "我的" : "项目")
                 .toolbar { if target == .projects { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } } }
                 .interactiveDismissDisabled(revoking)

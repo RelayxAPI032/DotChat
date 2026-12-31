@@ -163,6 +163,8 @@ private actor LocalHistory {
     private var loading = false
     var readyForInput: Bool { !api.token.isEmpty && !current.busy && delivery.pending[current.id] == nil }
     @ObservationIgnored private var floor = -1
+    @ObservationIgnored private var hasLivePage = false
+    @ObservationIgnored private var streamRevision = 0
     @ObservationIgnored private var stateFloor = -1
     @ObservationIgnored private var older: Task<Void, Never>?
     @ObservationIgnored private var modelLoad: Task<Void, Never>?
@@ -172,10 +174,16 @@ private actor LocalHistory {
     // Keep a bounded set of recent transcripts for instant tab and drawer switches.
     @ObservationIgnored private var recentPages: [String:Page] = [:]
     @ObservationIgnored private var recentOrder: [String] = []
+    private func invalidatePageSequences() {
+        // A reconnect or missed frame breaks continuity. Keep previews until refreshed.
+        streamRevision += 1
+        hasLivePage = false
+        for id in recentOrder { recentPages[id]?.seq = -1 }
+    }
     private func rememberPage() {
-        guard !loading, !messages.isEmpty else { return }
+        guard !loading, hasLivePage || !messages.isEmpty else { return }
         let id = current.id
-        let rows = Array(messages.suffix(50))
+        let rows = messages.count <= 50 ? messages : Array(messages.suffix(50))
         recentOrder.removeAll { $0 == id }
         recentPages[id] = nil
         var cost = 0
@@ -184,7 +192,8 @@ private actor LocalHistory {
             cost += m.tools.reduce(0) { $0 + $1.utf8.count }
             if cost > 2_000_000 { return }
         }
-        recentPages[id] = Page(messages:rows,more:more || messages.count > rows.count,seq:floor)
+        let live = online && hasLivePage && !current.busy && delivery.pending[id] == nil
+        recentPages[id] = Page(messages:rows,more:more || messages.count > rows.count,seq:live ? floor : -1)
         recentOrder.append(id)
         while recentOrder.count > 5 { recentPages[recentOrder.removeFirst()] = nil }
     }
@@ -363,6 +372,7 @@ private actor LocalHistory {
                     // The server counter is process-local. Establish a fresh baseline on every ready.
                     stateFloor = -1
                     floor = -1
+                    invalidatePageSequences()
                     online = true
                     connectionIssue = nil
                     synchronize()
@@ -373,7 +383,10 @@ private actor LocalHistory {
                         let frame = try await Self.receive(ws)
                         try Task.checkCancellation()
                         guard frame.seq > cursor else { continue }
-                        if frame.seq != cursor + 1 { synchronize() }
+                        if frame.seq != cursor + 1 {
+                            invalidatePageSequences()
+                            synchronize()
+                        }
                         cursor = frame.seq
                         consume(frame)
                     }
@@ -498,6 +511,7 @@ private actor LocalHistory {
         current = updated
     }
     private func consume(_ f: Frame) {
+        if let id = f.chat?.id ?? f.chatId, id != current.id { recentPages[id] = nil }
         if let c = f.chat {
             guard f.seq > stateFloor else { return }
             stateFloor = f.seq
@@ -536,7 +550,6 @@ private actor LocalHistory {
         }
         if let id = f.chatId, id != current.id {
             if let user = f.message, user.role == "user" { delivered(user.id, in:id) }
-            recentPages[id] = nil
             return
         }
         guard f.chatId == current.id, f.seq > floor else { return }
@@ -575,6 +588,7 @@ private actor LocalHistory {
     }
 
     private func refresh() async throws {
+        let stream = streamRevision
         flushDeltas()
         older?.cancel()
         older = nil
@@ -591,9 +605,10 @@ private actor LocalHistory {
             }
         }
         let page: Page = try await api.get("/messages", query: ["id":current.id])
-        guard g == generation, !Task.isCancelled else { return }
+        guard g == generation, stream == streamRevision, !Task.isCancelled else { return }
         let last = messages.last
         floor = page.seq
+        hasLivePage = online && page.seq >= 0
         if let row = page.messages.last, row.role == "assistant", last?.id == row.id,
            current.busy || flow.activeID == row.id {
             flow.offer(id:row.id, full:row.text, previous:last?.text ?? "")
@@ -637,20 +652,31 @@ private actor LocalHistory {
         rememberPage()
         older?.cancel()
         older = nil
+        var draftsChanged = false
         if current.id != c.id {
-            delivery.drafts[current.id] = composition()
-            takeDraft(for:c)
+            let outgoing = composition()
+            let saved = delivery.drafts[current.id]
+            if outgoing?.text != saved?.text || outgoing?.attachments != saved?.attachments || outgoing?.chat != saved?.chat {
+                delivery.drafts[current.id] = outgoing
+                draftsChanged = true
+            }
+            // Skip both assignments for empty drafts. Even assigning "" fires didSet.
+            if delivery.drafts[c.id] != nil { draftsChanged = true }
+            if outgoing != nil || delivery.drafts[c.id] != nil { takeDraft(for:c) }
         }
         generation += 1
         loading = false
-        floor = -1
         queued = []
-        let cachedPage = recentPages[c.id]
+        let cachedPage = recentPages.removeValue(forKey:c.id)
+        recentOrder.removeAll { $0 == c.id }
+        let sequence = cachedPage?.seq ?? -1
+        hasLivePage = online && sequence >= 0 && !c.busy && delivery.pending[c.id] == nil
+        floor = hasLivePage ? sequence : -1
         more = cachedPage?.more ?? false
         current = c
         messages = cachedPage?.messages ?? []
         overlayPending()
-        saveSoon(immediate:true)
+        if draftsChanged { saveSoon(immediate:true) }
     }
     func openFreshChat() {
         switchTo(Chat(id:UUID().uuidString, title:"新对话", model:delivery.model, effort:delivery.effort))
@@ -670,7 +696,7 @@ private actor LocalHistory {
         let selectedChat = chats.first(where:{ $0.id == chat.id }) ?? delivery.pending[chat.id]?.chat
             ?? delivery.drafts[chat.id]?.chat ?? chat
         switchTo(selectedChat)
-        guard !api.token.isEmpty, selectedChat.updated > 0 || chat.id == "dots" else { return }
+        guard !hasLivePage, !api.token.isEmpty, selectedChat.updated > 0 || chat.id == "dots" else { return }
         let selected = generation
         loading = true
         Task {

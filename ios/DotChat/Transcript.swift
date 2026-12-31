@@ -58,7 +58,7 @@ private struct MessageHistory: View {
         .fullScreenCover(item: $gallery, onDismiss: { systemInteraction = false }) { selection in
             ImageLightbox(store: store, selection: selection)
         }
-        .contentMargins(.top, store.current.id == "dots" ? 96 : 14, for: .scrollContent)
+        .contentMargins(.top, store.current.id == "dots" ? 108 : 14, for: .scrollContent)
         .scrollEdgeEffectStyle(.soft, for: .top)
         .contentMargins(.bottom,12,for:.scrollContent)
         .scrollDismissesKeyboard(.interactively)
@@ -70,13 +70,13 @@ private struct MessageHistory: View {
         .onScrollGeometryChange(for:HistoryMetrics.self) { g in
             let height = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom
             let excess = height - g.containerSize.height
-            return HistoryMetrics(height:height,overflows:excess > 1,
+            return HistoryMetrics(height:Int(height.rounded()),overflows:excess > 1,
                 near:excess <= 16 || excess - g.contentOffset.y - g.contentInsets.top <= 16)
         } action: { old, latest in
             nearBottom = latest.near
             contentOverflows = latest.overflows
             if !latest.overflows { browsingHistory = false }
-            if !browsingHistory && latest.overflows && (latest.height > old.height || !old.overflows) {
+            if !browsingHistory && latest.overflows && (abs(latest.height - old.height) > 2 || !old.overflows) {
                 position.scrollTo(edge:.bottom)
             }
         }
@@ -109,7 +109,7 @@ private struct MessageHistory: View {
 }
 
 private struct HistoryMetrics: Equatable {
-    let height: CGFloat
+    let height: Int
     let overflows: Bool
     let near: Bool
 }

@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 struct Composer: View {
     @Bindable var store: Store
+    let active: Bool
     let showFiles: () -> Void
     let showProjects: () -> Void
     var requestPairing: (() -> Void)? = nil
@@ -91,6 +92,9 @@ struct Composer: View {
             Text("要拍摄照片，请在设置中允许 DotChat 使用相机。")
         }
         .onChange(of: store.current.id) { pending = nil; dictation.cancel() }
+        .onChange(of: ObjectIdentifier(store)) { dictation.cancel() }
+        .onChange(of: active) { _, visible in if !visible { dictation.cancel() } }
+        .onChange(of: reduced) { _, value in dictation.reduced = value }
         .onChange(of: scenePhase) { _,p in
             if p == .background { dictation.cancel() }
             if p == .active { openingSettings = false }
@@ -123,7 +127,16 @@ struct Composer: View {
                     attachments
                 }
                 HStack(alignment: .bottom, spacing: 2) {
-                    addMenu
+                    if dictation.phase == .recording || dictation.phase == .transcribing {
+                        Image(systemName: "waveform")
+                            .font(.title2).foregroundStyle(.tint)
+                            .symbolEffect(.variableColor.iterative.dimInactiveLayers, options: .repeating,
+                                          isActive: !reduced && dictation.phase == .recording)
+                            .frame(width: 44, height: 44)
+                            .accessibilityHidden(true)
+                    } else {
+                        addMenu.disabled(dictation.phase != .idle)
+                    }
                     TextField(store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
                         .focused(focus)
                         .multilineTextAlignment(store.current.id == "dots" && store.draft.isEmpty && !focus.wrappedValue ? .center : .leading)
@@ -133,7 +146,9 @@ struct Composer: View {
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .padding(.leading, 1)
-                    if store.current.status == "running" && store.messages.last?.role == "assistant" &&
+                        .disabled(dictation.phase != .idle)
+                        .animation(reduced || dictation.phase == .idle ? nil : .snappy(duration: 0.18), value: store.draft)
+                    if dictation.phase == .idle && store.current.status == "running" && store.messages.last?.role == "assistant" &&
                         store.deliveryFailure == nil && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty {
                         Button("追加指令",systemImage:"arrow.turn.down.right") { store.steer() }
                             .labelStyle(.iconOnly).buttonStyle(.plain)
@@ -143,8 +158,7 @@ struct Composer: View {
                     HStack(spacing:0) {
                         if showingVoice { voiceControls }
                         else {
-                            if !store.presentingReply && store.deliveryFailure == nil &&
-                                store.draft.isEmpty && !store.attachments.isEmpty {
+                            if !store.presentingReply && store.deliveryFailure == nil {
                                 voiceControls
                             }
                             action.transition(.opacity)
@@ -158,7 +172,17 @@ struct Composer: View {
         }
         .padding(.horizontal, typeSize.isAccessibilitySize ? 10 : 18)
         .padding(.vertical, 5)
-        .sensoryFeedback(.selection, trigger: dictation.phase == .recording)
+        .sensoryFeedback(trigger: dictation.feedback) { _, feedback in
+            // SwiftUI's .start and .stop only play on watchOS.
+            switch feedback {
+            case .started: .impact(weight: .light)
+            case .stopped: .impact(flexibility: .rigid, intensity: 0.9)
+            case .success: .success
+            case .error: .error
+            case .cancelled: .selection
+            case nil: nil
+            }
+        }
     }
 
     private struct ImportKey: Equatable {
@@ -194,21 +218,26 @@ struct Composer: View {
 
     @ViewBuilder private var voiceControls: some View {
         if dictation.phase != .idle {
-            Button("取消听写",systemImage:"xmark") { dictation.cancel() }
-                .labelStyle(.iconOnly).buttonStyle(.plain).frame(minWidth:44,minHeight:44)
+            Button { dictation.cancel(restoring: store) } label: {
+                Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Circle())
+            }.buttonStyle(PressFeedback()).accessibilityLabel("取消听写")
         }
         switch dictation.phase {
         case .idle:
-            Button { dictation.toggle(store) } label: {
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                focus.wrappedValue = false
+                dictation.begin(store, reduced: reduced)
+            } label: {
                 Image(systemName: "mic").font(.title2.weight(.medium)).foregroundStyle(.primary)
                     .frame(width: 44, height: 44).contentShape(Circle())
-            }.buttonStyle(.plain).accessibilityLabel("开始听写")
+            }.buttonStyle(PressFeedback()).accessibilityLabel("开始听写")
         case .recording:
-            Button { dictation.toggle(store) } label: {
+            Button { dictation.finish(store) } label: {
                 Image(systemName: "stop.fill").foregroundStyle(.white)
                     .frame(width: 34, height: 34).background(.red, in: Circle())
                     .frame(width: 44, height: 44).contentShape(Circle())
-            }.buttonStyle(.plain).accessibilityLabel("正在录音，结束并转文字")
+            }.buttonStyle(PressFeedback()).accessibilityLabel("正在录音，结束听写")
         case .permission, .transcribing:
             ProgressView().frame(width: 44, height: 44)
                 .accessibilityLabel(dictation.phase == .permission ? "正在请求权限" : "正在转文字")
