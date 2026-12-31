@@ -216,6 +216,26 @@ private struct Home: View {
                 store.current.status = "running"
                 store.messages = [Message(id:"pending",role:"user",text:"你好",created:0)]
             }
+            if CommandLine.arguments.contains("-previewFlow") {
+                store.models = [ModelOption(id:"gpt-6.3-astra",efforts:["high","persistent"],isDefault:true)]
+                store.current.status = "running"
+                store.messages = [
+                    Message(id:"sent",role:"user",text:"你好",created:0),
+                    Message(id:"stream",role:"assistant",text:"",created:1)
+                ]
+                Task {
+                    try? await Task.sleep(for:.seconds(2))
+                    let parts = ["你好！👋\n\n","今天想聊点什么？我可以帮你：\n\n","- 检查项目和代码\n", "- 整理资料、撰写文档\n","- 制定计划、拆分任务"]
+                    for part in parts {
+                        guard store.messages.last?.id == "stream", store.messages.count == 2 else { return }
+                        let old = store.messages[1].text
+                        store.flow.offer(id:"stream",full:old+part,previous:old)
+                        store.messages[1].text += part
+                        try? await Task.sleep(for:.milliseconds(540))
+                    }
+                    store.current.status = "completed"
+                }
+            }
             if CommandLine.arguments.contains("-previewSettings") { chooseTab(.account) }
         }
         #endif

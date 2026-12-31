@@ -44,6 +44,38 @@ async function setup(t:TestContext){
  const send={id:randomUUID(),requestId:randomUUID(),text:'示例',projectId:'p',mode:'workspace-write'};
  return {get,post,app,headers,send,runs,turns,project,finish:()=>end()};
 }
+test('reply branch uses only the chosen text prefix, not later replies or the original writable thread',async t=>{
+ const {get,post,send,turns,runs,finish}=await setup(t);
+ assert.equal((await post('/send',send)).statusCode,200);
+ const first=turns.active.get(send.id)!;
+ assert.equal((await post('/branch',{id:send.id,messageId:first.m.id})).statusCode,409);
+ finish(); await first.completion;
+ const later={...send,requestId:randomUUID(),text:'后续内容不可泄漏'};
+ assert.equal((await post('/send',later)).statusCode,200);
+ const second=turns.active.get(send.id)!;
+ finish();await second.completion;
+ assert.equal((await post('/branch',{id:send.id,messageId:send.requestId})).statusCode,400);
+ assert.equal((await post('/branch',{id:'dots',messageId:first.m.id})).statusCode,400);
+ const branch=await post('/branch',{id:send.id,messageId:first.m.id});
+ assert.equal(branch.statusCode,200);
+ const {id,mode,projectId}=branch.json();
+ assert.notEqual(id,send.id);
+ assert.equal(mode,'read-only');
+ assert.equal(projectId,'p');
+ const copy=(await get('/messages?id='+id)).json().messages;
+ assert.equal(copy.length,2);
+ assert.notEqual(copy[1].id,first.m.id);
+ assert.equal(copy[1].text,'第一段完成');
+ assert.equal(copy[1].diff,'');
+ assert.equal((await post('/send',{id,projectId,requestId:randomUUID(),text:'继续'})).statusCode,200);
+ assert.equal(runs[2].threadId,undefined);
+ assert.match(runs[2].prompt,/第一段完成/);
+ assert.doesNotMatch(runs[2].prompt,/后续内容不可泄漏/);
+ assert.equal(runs[2].mode,'read-only');
+ assert.ok(runs[2].prompt.endsWith('继续'));
+ finish();await turns.active.get(id)!.completion;
+ assert.equal((await get('/messages?id='+send.id)).json().messages.length,4);
+});
 test('failed uploads can retry, and deleting a chat preserves the referenced project files',async t=>{
  const {post,send,turns,runs,project,finish}=await setup(t);
  const file=join(project,'example.txt');

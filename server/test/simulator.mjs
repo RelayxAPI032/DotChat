@@ -16,7 +16,10 @@ let steered = false;
 const engine = {
   async run(input, emit) {
     emit({type:'thread',threadId:input.threadId || randomUUID()});
-    if (input.prompt === '测试审批') {
+    if (input.prompt === '整段推送') {
+      if(input.model!=='relay-demo'||input.effort!=='persistent')throw Error('Model or effort mismatch');
+      emit({type:'delta',text:'收到。即使整段到达，也要逐字显示。👨‍👩‍👦 让我们检查输入、输出、换行和回复工具栏。\n\n**检查完成**'});
+    } else if (input.prompt === '测试审批') {
       if (!input.threadId || !steered) throw Error('Missing thread or instruction');
       emit({type:'approval',id:'confirm',text:'确认模拟操作？'});
       await new Promise(resolve=>{resolveApproval=resolve});
@@ -28,7 +31,7 @@ const engine = {
       emit({type:'delta',text:'，检查完成。'});
     }
   },
-  async models(){return [{id:'local',efforts:['high']}]},
+  async models(){return [{id:'local',efforts:['high'],isDefault:true},{id:'relay-demo',efforts:['high','persistent']}]},
   async history(){return []},async read(){return []},
   async interrupt(){},async steer(id,text){steered=text==='补充'},
   async approve(id,key,allow){if(allow && key==='confirm')resolveApproval()},

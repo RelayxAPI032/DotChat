@@ -21,6 +21,40 @@ import Foundation
             stage = "WebSocket 连接"
             test.start()
             try await wait { test.online && test.projects.count == 1 }
+            stage = "模型和强度切换"
+            try await wait { test.models.count == 2 }
+            guard test.activeModel?.id == "local" else { throw APIError("默认模型不匹配") }
+            test.current.effort = "high"
+            test.changeModel("relay-demo")
+            guard test.current.effort.isEmpty, test.activeModel?.efforts == ["high","persistent"],
+                  ModelOption.label("persistent") == "持续" else { throw APIError("切换模型时沿用了旧的强度") }
+            test.current.effort = "persistent"
+            stage = "整段推送的逐字展示"
+            test.draft = "整段推送"
+            test.send()
+            try await wait { !test.current.busy && test.flow.activeID != nil && !test.flow.visible.isEmpty }
+            let full = test.messages.last?.text ?? ""
+            guard full.hasSuffix("**检查完成**"), full.contains("👨‍👩‍👦") else { throw APIError("回复不完整") }
+            var previous = ""
+            var changes = 0
+            for _ in 0..<180 {
+                guard test.flow.activeID != nil else { break }
+                let piece = test.flow.visible
+                guard full.hasPrefix(piece),piece.hasPrefix(previous) else { throw APIError("回复文本回退或重复") }
+                if previous != piece { changes += 1 }
+                previous = piece
+                try await Task.sleep(for:.milliseconds(20))
+            }
+            guard changes >= 3, !test.presentingReply, test.messages.last?.text == full else {
+                throw APIError("整段返回未平滑显示")
+            }
+            stage = "分支对话"
+            let originalID = test.current.id
+            if let reply = test.messages.last { await test.branch(at:reply) }
+            try await wait { test.readyForInput && test.current.id != originalID && test.messages.count == 2 }
+            guard test.current.mode == "read-only", test.messages.last?.text == full else { throw APIError("分支不一致") }
+            test.newChat()
+            test.changeModel("")
             stage = "流式输出"
             test.newChat(projectId:"demo")
             test.current.mode = "workspace-write"

@@ -129,6 +129,13 @@ jobs:
             sleep 4
             xcrun simctl io "$device" screenshot "build/Screenshots/$screen.png"
           done
+          xcrun simctl launch --terminate-running-process "$device" "$bundle" -previewFlow -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+          frame=0
+          for delay in 2 2 4; do
+            sleep "$delay"
+            frame=$((frame+1))
+            xcrun simctl io "$device" screenshot "build/Screenshots/flow-$frame.png"
+          done
       - name: Upload light and dark screenshots
         if: inputs.screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
