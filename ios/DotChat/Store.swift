@@ -53,6 +53,47 @@ private actor LocalHistory {
     func clear() { cleared = true; try? FileManager.default.removeItem(at: url) }
 }
 
+private extension DeliveryJournal {
+    // Mutating the shared drafts dictionary can copy every entry. Assemble
+    // the snapshot here, alongside the encrypted journal write.
+    func saveSnapshot(_ state: DeliveryState, chatID: String, draft: Composition?, revision: Int) throws {
+        try Task.checkCancellation()
+        var snapshot = state
+        if draft != nil || state.drafts[chatID] != nil { snapshot.drafts[chatID] = draft }
+        try save(snapshot, revision: revision)
+    }
+}
+
+// These IDs belong to the current draft only. They never enter a request or
+// the journal, and survive appending/removing other files, even duplicate names.
+struct DraftAttachment: Identifiable, Sendable {
+    let id = UUID()
+    let file: Attachment
+    var editSource: String?
+
+    // A restored draft may no longer know the originating message. Compare
+    // equal-sized candidates off the main actor, returning only a stable ID.
+    @concurrent static func match(_ file: Attachment, in items: [Self]) async -> UUID? {
+        guard let payload = file.data else { return nil }
+        return items.first { item in
+            guard !Task.isCancelled, let other = item.file.data, other.utf8.count == payload.utf8.count else { return false }
+            return other == payload
+        }?.id
+    }
+}
+
+// Views outside the text field only need to know when a control changes state.
+struct DraftStatus: Equatable, Sendable {
+    let isEmpty, hasText, isImageCommand, hasImagePrefix: Bool
+
+    init(_ text: String) {
+        isEmpty = text.isEmpty
+        hasText = text.contains { !$0.isWhitespace }
+        isImageCommand = text == "/生图"
+        hasImagePrefix = text.hasPrefix("/生图")
+    }
+}
+
 @MainActor @Observable final class Store {
     let api: API
     var current = Chat(id: UUID().uuidString, title: "新对话")
@@ -77,10 +118,26 @@ private actor LocalHistory {
     var requestedInput = 0
     var requestedImageSettings = 0
     var imageMode = false { didSet { if imageMode != oldValue { saveSoon() } } }
-    var imageConfig = ImageGenConfig.load()
+    var deepThinking = false
+    var webSearchMode = false { didSet { if webSearchMode != oldValue { saveSoon() } } }
+    @ObservationIgnored private var chatPlugins: [String: (thinking: Bool, search: Bool)] = [:]
+    @ObservationIgnored private var effortOverrides: [String: (model: String, normal: String, forced: String)] = [:]
+    var imageConfig: ImageGenConfig
+    private static let optionsKey = "imageGeneration.options"
+    var imageOptions: ImageOptions {
+        get { imageConfig.options }
+        set {
+            guard newValue != imageConfig.options else { return }
+            imageConfig.options = newValue
+            // This record never contains a URL, a credential, a model ID or a prompt.
+            if let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: Self.optionsKey)
+            }
+        }
+    }
     private var imageTurns: [String: [ImageTurn]] = [:]
     @ObservationIgnored private var imageTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var imageUploads: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var imageUploads: [String: (chatID: String, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var imageDrafts = Set<String>()
     var activeImage: ImageTurn? {
         guard let last = imageTurns[current.id]?.last, last.generating else { return nil }
@@ -97,20 +154,23 @@ private actor LocalHistory {
     }
     func changeModel(_ id: String) {
         guard id != current.model else { return }
+        effortOverrides[current.id] = nil
         current.model = id
         current.effort = ""
         rememberModel()
     }
     func changeEffort(_ id: String) {
         current.effort = id
+        effortOverrides[current.id]?.normal = id
         rememberModel()
     }
-    private func rememberModel() {
-        guard current.id != "dots" else { return }
-        pickedModel = true
-        delivery.model = current.model
-        delivery.effort = current.effort
-        saveSoon(immediate:true)
+    private func rememberModel(flush: Bool = true) {
+        if current.id != "dots" {
+            pickedModel = true
+            delivery.model = current.model
+            delivery.effort = current.effort
+        }
+        if flush { saveSoon(immediate: true) }
     }
     func reloadModels() {
         guard !api.token.isEmpty, !revoked else { return }
@@ -132,8 +192,29 @@ private actor LocalHistory {
             fetchingModels = false
         }
     }
-    var attachments: [Attachment] = [] { didSet { saveSoon() } }
-    var draft = "" { didSet { saveSoon() } }
+    var draftAttachments: [DraftAttachment] = [] {
+        didSet {
+            for item in oldValue where !draftAttachments.contains(where: { $0.id == item.id }) {
+                imageCache.removeDraft(item.id)
+            }
+            saveSoon()
+        }
+    }
+    var attachments: [Attachment] {
+        get { draftAttachments.map(\.file) }
+        set {
+            guard !newValue.isEmpty || !draftAttachments.isEmpty else { return }
+            draftAttachments = newValue.map { DraftAttachment(file: $0) }
+        }
+    }
+    private(set) var draftStatus = DraftStatus("")
+    var draft = "" {
+        didSet {
+            let status = DraftStatus(draft)
+            if status != draftStatus { draftStatus = status }
+            saveSoon()
+        }
+    }
     private var delivery = DeliveryState()
     private let journal: DeliveryJournal
     @ObservationIgnored private var restored = false
@@ -141,6 +222,7 @@ private actor LocalHistory {
     @ObservationIgnored private var pickedModel = false
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var saveDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var attempts: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var stops: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var monitor: NWPathMonitor?
@@ -157,7 +239,8 @@ private actor LocalHistory {
         delivery.drafts.values.sorted { $0.modified > $1.modified }.map { item in
             var c = item.chat
             if c.updated == 0 {
-                c.title = item.text.isEmpty ? (item.attachments.first?.name ?? "草稿") : String(item.text.prefix(32))
+                let text = Self.displayPrompt(item.text)
+                c.title = text.isEmpty ? (item.attachments.first?.name ?? "草稿") : String(text.prefix(32))
             }
             return c
         }
@@ -166,7 +249,8 @@ private actor LocalHistory {
         delivery.pending.values.sorted { $0.created > $1.created }.map { item in
             var c = item.chat
             if c.updated == 0 {
-                c.title = item.body.text.isEmpty ? (item.body.attachments.first?.name ?? "附件") : String(item.body.text.prefix(32))
+                let text = Self.displayPrompt(item.body.text)
+                c.title = text.isEmpty ? (item.body.attachments.first?.name ?? "附件") : String(text.prefix(32))
             }
             return c
         }
@@ -219,38 +303,60 @@ private actor LocalHistory {
 
     init(api: API) {
         self.api = api
+        var config = ImageGenConfig.load()
+        if let data = UserDefaults.standard.data(forKey: Self.optionsKey),
+           let defaults = try? JSONDecoder().decode(ImageOptions.self, from: data) {
+            config.options = defaults
+        }
+        imageConfig = config
         cache = LocalHistory(api: api)
         journal = DeliveryJournal(api: api)
     }
 
     private func composition() -> Composition? {
-        guard !draft.isEmpty || !attachments.isEmpty else { return nil }
+        guard !draft.isEmpty || !draftAttachments.isEmpty else { return nil }
         var c = current
         c.mode = "read-only"
         if c.updated == 0 { c.status = "idle" }
-        return Composition(chat:c, text:imageMode ? "/生图 " + draft : draft, attachments:attachments)
+        return Composition(chat:c, text:imageMode ? "/生图 " + draft : chatPrompt, attachments:attachments)
     }
 
     private func saveSoon(immediate: Bool = false) {
         guard restored, !discarded, !api.token.isEmpty else { return }
-        saveTask?.cancel()
-        saveTask = Task {
+        // One sleeper per burst of input. Keystrokes move its deadline and
+        // cannot postpone an immediate save already enqueued on the main actor.
+        if saveTask != nil && saveDeadline == nil { return }
+        if immediate {
+            saveTask?.cancel()
+            saveDeadline = nil
+        } else {
+            saveDeadline = ContinuousClock.now.advanced(by: .milliseconds(900))
+            guard saveTask == nil else { return }
+        }
+        saveTask = Task { [weak self] in
             do {
-                if !immediate { try await Task.sleep(for:.milliseconds(300)) }
+                while let deadline = self?.saveDeadline, deadline > ContinuousClock.now {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                }
                 try Task.checkCancellation()
-                try await writeJournal()
+                guard let self else { return }
+                self.saveTask = nil
+                try await self.writeJournal()
             } catch is CancellationError {
             } catch {
-                if !discarded { self.error = "本机保存失败，请检查可用空间和设备锁定状态。" }
+                if let self, !self.discarded { self.error = "本机保存失败，请检查可用空间和设备锁定状态。" }
             }
         }
     }
     private func writeJournal() async throws {
+        try Task.checkCancellation()
         guard restored, !discarded else { throw CancellationError() }
+        // A direct send/stop flush includes any edits waiting for the timer.
+        saveTask?.cancel()
+        saveTask = nil
+        saveDeadline = nil
         revision += 1
-        var next = delivery
-        next.drafts[current.id] = composition()
-        try await journal.save(next, revision:revision)
+        try await journal.saveSnapshot(delivery, chatID: current.id, draft: composition(), revision: revision)
     }
     private func restoreLocal() {
         guard !restored, restoring == nil else { return }
@@ -281,14 +387,17 @@ private actor LocalHistory {
                         current.effort = saved.effort
                         if var early = delivery.pending[current.id] {
                             let b = early.body
+                            let effort = b.effort != early.chat.effort ? b.effort : saved.effort
+                            if effort != saved.effort { effortOverrides[b.id] = (saved.model, saved.effort, effort) }
                             let body = Outgoing(id:b.id, requestId:b.requestId, text:b.text, model:saved.model,
-                                                effort:saved.effort, mode:b.mode, projectId:b.projectId, attachments:b.attachments)
-                            early = PendingSend(body:body, chat:current, created:early.created)
+                                                effort:effort, mode:b.mode, projectId:b.projectId, attachments:b.attachments)
+                            early = PendingSend(body:body, chat:current, created:early.created,
+                                                failure:early.failure, automatic:early.automatic)
                             delivery.pending[b.id] = early
                         }
                     }
                 }
-                if delivery.drafts[current.id] != nil, draft.isEmpty, attachments.isEmpty {
+                if delivery.drafts[current.id] != nil, draft.isEmpty, draftAttachments.isEmpty {
                     takeDraft(for:current)
                 }
                 restored = true
@@ -500,13 +609,15 @@ private actor LocalHistory {
     }
     func clearCache() {
         for task in imageTasks.values { task.cancel() }
-        for task in imageUploads.values { task.cancel() }
+        for upload in imageUploads.values { upload.task.cancel() }
         imageTasks.removeAll()
         imageUploads.removeAll()
         imageTurns.removeAll()
         imageCache.clear()
         discarded = true
         saveTask?.cancel()
+        saveTask = nil
+        saveDeadline = nil
         restoring?.cancel()
         Task { await journal.clear() }
         recentPages.removeAll()
@@ -520,11 +631,21 @@ private actor LocalHistory {
                             messages: Array(messages.suffix(50)), more: more || messages.count > 50)
         Task { await cache.save(recent) }
     }
+    // The server echoes the effort used for a turn. Keep a plugin override
+    // separate from the user's regular model picker, even after switching tabs.
+    private func applyingPickerEffort(_ chat: Chat) -> Chat {
+        guard let preference = effortOverrides[chat.id], preference.model == chat.model,
+              preference.forced == chat.effort else { return chat }
+        var copy = chat
+        copy.effort = preference.normal
+        return copy
+    }
+
     // Preserve edits made in the composer while a server refresh was in flight.
     private func updateCurrent(_ chat: Chat) {
-        var updated = chat
+        var updated = applyingPickerEffort(chat)
         if chat.projectId != current.projectId {
-            attachments.removeAll { $0.path != nil }
+            draftAttachments.removeAll { $0.file.path != nil }
         } else if let previous = chats.first(where: { $0.id == current.id }) {
             if current.mode != previous.mode { updated.mode = current.mode }
             if current.model != previous.model || current.effort != previous.effort {
@@ -559,6 +680,8 @@ private actor LocalHistory {
             chats.removeAll { $0.id == f.chatId }
             if current.id == f.chatId { newChat() }
             if let id = f.chatId {
+                chatPlugins[id] = nil
+                effortOverrides[id] = nil
                 recentPages[id] = nil
                 recentOrder.removeAll { $0 == id }
                 if let item = delivery.pending.removeValue(forKey:id) {
@@ -674,6 +797,9 @@ private actor LocalHistory {
         if text.hasPrefix("/生图 ") {
             imageMode = true
             draft = String(text.dropFirst(4))
+        } else if text.hasPrefix(Self.searchInstruction) {
+            webSearchMode = true
+            draft = Self.displayPrompt(text)
         } else { draft = text }
         attachments = item?.attachments ?? []
     }
@@ -686,10 +812,13 @@ private actor LocalHistory {
         var draftsChanged = false
         if current.id != c.id {
             let outgoing = composition()
+            chatPlugins[current.id] = deepThinking || webSearchMode ? (deepThinking, webSearchMode) : nil
+            let plugins = chatPlugins.removeValue(forKey: c.id)
+            deepThinking = plugins?.thinking ?? false
+            webSearchMode = plugins?.search ?? false
             if imageMode { imageDrafts.insert(current.id) } else { imageDrafts.remove(current.id) }
             imageMode = imageDrafts.remove(c.id) != nil
-            let saved = delivery.drafts[current.id]
-            if outgoing?.text != saved?.text || outgoing?.attachments != saved?.attachments || outgoing?.chat != saved?.chat {
+            if outgoing != nil || delivery.drafts[current.id] != nil {
                 delivery.drafts[current.id] = outgoing
                 draftsChanged = true
             }
@@ -706,21 +835,21 @@ private actor LocalHistory {
         hasLivePage = online && sequence >= 0 && !c.busy && delivery.pending[c.id] == nil
         floor = hasLivePage ? sequence : -1
         more = cachedPage?.more ?? false
-        current = c
+        current = applyingPickerEffort(c)
         messages = cachedPage?.messages ?? []
         mergeImageTurns()
         overlayPending()
-        if draftsChanged { saveSoon(immediate:true) }
+        if draftsChanged || saveTask != nil { saveSoon(immediate:true) }
     }
     func openFreshChat() {
         switchTo(Chat(id:UUID().uuidString, title:"新对话", model:delivery.model, effort:delivery.effort))
     }
     func newChat(projectId: String = "") {
         if current.id != "dots", current.updated == 0, !current.busy, current.projectId != projectId,
-           messages.isEmpty, !attachments.contains(where:{ $0.path != nil }) {
+           messages.isEmpty, !draftAttachments.contains(where:{ $0.file.path != nil }) {
             current.projectId = projectId
             current.mode = "read-only"
-            saveSoon()
+            saveSoon(immediate: true)
             return
         }
         switchTo(Chat(id:UUID().uuidString,title:"新对话",projectId:projectId,
@@ -781,6 +910,7 @@ private actor LocalHistory {
             if !turn.generating, let serverPage,
                serverPage.messages.contains(where: { $0.id == reply.id && !$0.files.isEmpty }) {
                 for source in PhotoSource.sent(reply, chat: id) { imageCache.releaseLocal(source) }
+                for source in PhotoSource.sent(turn.user, chat: id) { imageCache.releaseLocal(source) }
                 continue
             }
             pending.append(turn)
@@ -798,21 +928,62 @@ private actor LocalHistory {
     }
 
     func editImage(_ source: PhotoSource) async throws {
-        guard current.id == source.chat else { throw CancellationError() }
+        guard !discarded, current.id == source.chat else { throw CancellationError() }
+        if !hasReference(source) { try await addReference(source) }
+        try Task.checkCancellation()
+        guard !discarded, current.id == source.chat else { throw CancellationError() }
+        imageMode = true
+        requestedInput += 1
+    }
+
+    private func hasReference(_ source: PhotoSource) -> Bool {
+        let sourceID = source.id
+        return draftAttachments.contains { item in
+            item.editSource == sourceID || (item.editSource != nil && item.id.uuidString == source.draftKey)
+        }
+    }
+
+    private func addReference(_ source: PhotoSource) async throws {
         let bytes = try await imageCache.original(source, api: api)
+        try Task.checkCancellation()
+        guard !discarded, current.id == source.chat else { throw CancellationError() }
         let file = try await ImageGenService.reference(bytes)
         try Task.checkCancellation()
         guard !discarded, current.id == source.chat else { throw CancellationError() }
-        let existing = attachments.contains(where: { $0.data == file.data })
-        if !existing {
-            let count = attachments.reduce(0) { $0 + ($1.data?.utf8.count ?? 0) }
-            guard attachments.count < 12, count + (file.data?.utf8.count ?? 0) <= ImageGenService.maxBytes / 3 * 4 else {
-                throw APIError("附件最多 12 个，总大小不能超过 12 MiB。请移除部分附件。")
+        if let key = source.draftKey {
+            // Editing a file already in this draft replaces it in place. Never
+            // resurrect a removed file or reuse its cached full-size original.
+            guard let index = draftAttachments.firstIndex(where: { $0.id.uuidString == key }) else {
+                throw CancellationError()
             }
-            attachments.append(file)
+            try installReference(file, source: source, replacing: index)
+            return
         }
-        imageMode = true
-        requestedInput += 1
+        var candidates: [DraftAttachment]
+        var match: UUID?
+        repeat {
+            candidates = draftAttachments
+            match = await DraftAttachment.match(file, in: candidates)
+            try Task.checkCancellation()
+            guard !discarded, current.id == source.chat else { throw CancellationError() }
+            if hasReference(source) { return }
+        } while !candidates.elementsEqual(draftAttachments, by: { $0.id == $1.id })
+        if let match, let index = draftAttachments.firstIndex(where: { $0.id == match }) {
+            draftAttachments[index].editSource = source.id
+            return
+        }
+        try installReference(file, source: source)
+    }
+
+    private func installReference(_ file: Attachment, source: PhotoSource, replacing index: Int? = nil) throws {
+        var next = draftAttachments
+        let item = DraftAttachment(file: file, editSource: source.id)
+        if let index { next[index] = item } else { next.append(item) }
+        let count = next.reduce(0) { $0 + ($1.file.data?.utf8.count ?? 0) }
+        guard next.count <= 12, count <= ImageGenService.maxBytes / 3 * 4 else {
+            throw APIError("附件最多 12 个，总大小不能超过 12 MiB。请移除部分附件。")
+        }
+        draftAttachments = next
     }
 
     func generateImage() {
@@ -832,8 +1003,10 @@ private actor LocalHistory {
         let user = Message(id: UUID().uuidString, role: "user", text: prompt, created: timestamp,
                            files: files.map(\.name), media: MessageMedia.images(files, project: chat.projectId))
         let reply = Message(id: UUID().uuidString, role: "assistant", text: "", created: timestamp + 1, model: config.model)
-        let turn = ImageTurn(chat: chat, user: user, assistant: reply, size: config.size, started: now)
-        imageCache.seed(files, chat: chat.id, message: user.id, project: chat.projectId)
+        let size = ImageGenService.resolveSize(config.options)
+        let turn = ImageTurn(chat: chat, user: user, assistant: reply, size: size ?? "auto", started: now)
+        imageCache.seed(files, chat: chat.id, message: user.id, project: chat.projectId,
+                        draft: draftAttachments, local: true)
         imageTurns[chat.id, default: []].append(turn)
         messages.append(contentsOf: [user, reply])
         delivery.drafts[chat.id] = nil
@@ -843,7 +1016,7 @@ private actor LocalHistory {
         saveSoon(immediate: true)
         imageTasks[chat.id] = Task { [weak self] in
             do {
-                let image = try await ImageGenService.generate(config: config, prompt: prompt, attachments: files)
+                let image = try await ImageGenService.generate(config: config, prompt: prompt, size: size, attachments: files)
                 try Task.checkCancellation()
                 self?.completeImage(turn, image: image, files: files)
             } catch {
@@ -851,6 +1024,10 @@ private actor LocalHistory {
                 self?.abandonImage(turn, files: files, reason: reason)
             }
         }
+    }
+
+    private func uploads(in chatID: String) -> [Task<Void, Never>] {
+        imageUploads.values.compactMap { $0.chatID == chatID ? $0.task : nil }
     }
 
     private func completeImage(_ turn: ImageTurn, image: GeneratedImage, files: [Attachment]) {
@@ -861,7 +1038,7 @@ private actor LocalHistory {
         let name = "生成图像-\(replyID.prefix(8)).\(image.ext)"
         let media = MessageMedia(index: 0, name: name, kind: "image")
         let source = PhotoSource(chat: id, message: replyID, media: media)
-        imageCache.seed(image.bytes, for: source)
+        imageCache.seed(image, for: source)
         var reply = turn.assistant
         reply.text = ""
         reply.files = [name]
@@ -873,9 +1050,16 @@ private actor LocalHistory {
             recentPages[id]?.messages[row] = reply
         }
         guard !api.token.isEmpty else { return }
-        imageUploads[replyID] = Task { [weak self, api] in
+        let bytes = image.bytes
+        // Serialize image commits within this chat without delaying local display.
+        let priorUploads = uploads(in: id)
+        let upload = Task { [weak self, api] in
             defer { self?.imageUploads[replyID] = nil }
-            let encoded = await ImageGenService.encodeImage(image.bytes)
+            for earlier in priorUploads {
+                await earlier.value
+                guard !Task.isCancelled else { return }
+            }
+            let encoded = await ImageGenService.encodeImage(bytes)
             guard !Task.isCancelled else { return }
             let payload = ImageMessageRequest(id: id, requestId: turn.user.id, assistantId: replyID,
                 prompt: turn.user.text, model: turn.assistant.model ?? "gpt-image-1", projectId: turn.chat.projectId,
@@ -885,18 +1069,20 @@ private actor LocalHistory {
             guard ack?.ok == true, !Task.isCancelled else { return }
             self?.synchronize()
         }
+        imageUploads[replyID] = (id, upload)
     }
 
     private func abandonImage(_ turn: ImageTurn, files: [Attachment], reason: String?) {
         let id = turn.chat.id
         guard !discarded, imageTurns[id]?.last?.assistant.id == turn.assistant.id else { return }
         imageTasks[id] = nil
+        for source in PhotoSource.sent(turn.user, chat: id) { imageCache.releaseLocal(source) }
         imageTurns[id]?.removeLast()
         if imageTurns[id]?.isEmpty == true { imageTurns[id] = nil }
         let ids = [turn.user.id, turn.assistant.id]
         recentPages[id]?.messages.removeAll { ids.contains($0.id) }
         if current.id == id { messages.removeAll { ids.contains($0.id) } }
-        if current.id == id && draft.isEmpty && attachments.isEmpty {
+        if current.id == id && draft.isEmpty && draftAttachments.isEmpty {
             draft = turn.user.text
             attachments = files
             imageMode = true
@@ -910,26 +1096,49 @@ private actor LocalHistory {
         if let reason { error = reason }
     }
 
+    private static let searchInstruction = "请联网搜索并核实最新信息，附上来源链接。\n\n"
+
+    static func displayPrompt(_ text: String) -> String {
+        text.hasPrefix(searchInstruction) ? String(text.dropFirst(searchInstruction.count)) : text
+    }
+
+    private var chatPrompt: String {
+        webSearchMode && !draft.hasPrefix(Self.searchInstruction) ? Self.searchInstruction + draft : draft
+    }
+
+    private var sendEffort: String {
+        guard deepThinking else { return current.effort }
+        guard let levels = activeModel?.efforts, !levels.isEmpty else { return "high" }
+        for name in ["persistent", "continuous", "sustained", "max", "ultra", "xhigh", "high", "medium", "low", "minimal"] {
+            if let level = levels.first(where: { $0.lowercased() == name }) { return level }
+        }
+        return levels.last ?? current.effort
+    }
+
     func send() {
         if imageMode { generateImage(); return }
-        guard readyForInput, !discarded, !attachments.isEmpty || draft.contains(where:{ !$0.isWhitespace }) else { return }
+        guard readyForInput, !discarded, !draftAttachments.isEmpty || draftStatus.hasText else { return }
         if revoked { error = connectionIssue; return }
         flow.finish()
         if let selected = activeModel, !selected.efforts.isEmpty, !current.effort.isEmpty,
            !selected.efforts.contains(current.effort) { current.effort = "" }
-        if restored || pickedModel || current.updated > 0 { rememberModel() }
+        if restored || pickedModel || current.updated > 0 { rememberModel(flush: false) }
         let c = current
-        let body = Outgoing(id:c.id, requestId:UUID().uuidString, text:draft, model:c.model, effort:c.effort,
+        let body = Outgoing(id:c.id, requestId:UUID().uuidString, text:chatPrompt, model:c.model, effort:sendEffort,
                             mode:c.mode, projectId:c.projectId, attachments:attachments)
+        effortOverrides[c.id] = body.effort == c.effort ? nil : (c.model, c.effort, body.effort)
         let item = PendingSend(body:body, chat:c, created:Int64(Date().timeIntervalSince1970 * 1000))
-        imageCache.seed(body)
+        imageCache.seed(body.attachments, chat: body.id, message: body.requestId, project: body.projectId,
+                        draft: draftAttachments)
         delivery.pending[c.id] = item
         delivery.drafts[c.id] = nil
         current.status = "running"
         messages.append(item.local)
         draft = ""
         attachments = []
-        if restored { submit(c.id) } else { restoreLocal() }
+        if !restored { restoreLocal() }
+        else if running { submit(c.id) } // submit writes the queue before transmission.
+        else { saveSoon(immediate: true) }
     }
 
     private func resumeDelivery(wake:Bool = false) {
@@ -957,6 +1166,12 @@ private actor LocalHistory {
                 }
                 guard !Task.isCancelled, delivery.pending[id]?.body.requestId == body.requestId else { return }
                 do {
+                    // A follow-up must see this chat's completed images. Snapshot
+                    // the tasks before suspending, as each removes itself on exit.
+                    for upload in uploads(in: id) {
+                        await upload.value
+                        guard !Task.isCancelled, delivery.pending[id]?.body.requestId == body.requestId else { return }
+                    }
                     let ack: Ack = try await api.post("/send",body)
                     guard ack.ok else { throw APIError("未收到发送确认") }
                     guard !Task.isCancelled, delivery.pending[id]?.body.requestId == body.requestId else { return }
@@ -966,7 +1181,8 @@ private actor LocalHistory {
                     if current.id == id { current.status = "running" }
                     if !chats.contains(where:{ $0.id == id }) {
                         var header = item.chat
-                        header.title = body.text.isEmpty ? (body.attachments.first?.name ?? "附件") : String(body.text.prefix(36))
+                        let text = Self.displayPrompt(body.text)
+                        header.title = text.isEmpty ? (body.attachments.first?.name ?? "附件") : String(text.prefix(36))
                         header.updated = item.created
                         header.status = "running"
                         chats.insert(header,at:0)
@@ -1002,8 +1218,9 @@ private actor LocalHistory {
         storeSeparately(Composition(chat:item.chat, text:item.body.text, attachments:item.body.attachments))
     }
     private func restoreInput(_ item:PendingSend) {
-        if draft.isEmpty && attachments.isEmpty && item.body.projectId == current.projectId {
-            draft = item.body.text
+        if draft.isEmpty && draftAttachments.isEmpty && item.body.projectId == current.projectId {
+            if item.body.text.hasPrefix(Self.searchInstruction) { webSearchMode = true }
+            draft = Self.displayPrompt(item.body.text)
             attachments = item.body.attachments
         } else { keepCopy(item) }
     }
@@ -1057,13 +1274,13 @@ private actor LocalHistory {
     var steering = false
     func steer() {
         guard !steering, !revoked, current.status == "running", let message = messages.last,
-              message.role == "assistant", !draft.isEmpty, attachments.isEmpty else { return }
-        let id = current.id, text = draft
+              message.role == "assistant", !draft.isEmpty, draftAttachments.isEmpty else { return }
+        let id = current.id, text = draft, prompt = chatPrompt
         steering = true
         Task {
             defer { steering = false }
             do {
-                let _: Ack = try await api.post("/steer",["id":id,"messageId":message.id,"text":text])
+                let _: Ack = try await api.post("/steer",["id":id,"messageId":message.id,"text":prompt])
                 if current.id == id && draft == text { draft = "" }
             } catch { self.error = error.localizedDescription }
         }
@@ -1107,11 +1324,11 @@ private actor LocalHistory {
     func attach(_ project:Project, path:String) {
         if current.projectId != project.id {
             if current.updated > 0 || !messages.isEmpty || current.busy { newChat(projectId: project.id) }
-            else { current.projectId = project.id; current.mode = "read-only"; attachments.removeAll { $0.path != nil } }
+            else { current.projectId = project.id; current.mode = "read-only"; draftAttachments.removeAll { $0.file.path != nil } }
         }
-        guard attachments.count < 12 else { error = "最多添加 12 个附件"; return }
-        guard !attachments.contains(where: { $0.path == path }) else { return }
-        attachments.append(Attachment(name:(path as NSString).lastPathComponent,path:path))
+        guard draftAttachments.count < 12 else { error = "最多添加 12 个附件"; return }
+        guard !draftAttachments.contains(where: { $0.file.path == path }) else { return }
+        draftAttachments.append(DraftAttachment(file: Attachment(name: (path as NSString).lastPathComponent, path: path)))
     }
     func importThread(_ thread:RemoteThread) {
         let source = current.id

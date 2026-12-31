@@ -67,6 +67,9 @@ chat deleted and echoes the supplied assistant ID or generates one if omitted. A
 returns 409 for a new turn, a cancelled request 410, oversized content 413 and conflicting
 IDs or changed content under an accepted request ID 422.
 
+The next `POST /send` in the same chat and project automatically gives Codex the unseen
+image-generation turns with up to six of the most recent valid generated and reference images.
+
 Message.files remains the ordered string array. Optional media contains image entries
 {index, name, kind:"image", projectId?, path?}. The zero-based index refers to files, including
 non-images. For a project reference use GET /file with its projectId and path. Older messages

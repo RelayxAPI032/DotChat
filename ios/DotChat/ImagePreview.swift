@@ -1,4 +1,4 @@
-import ImageIO
+import CryptoKit
 import Photos
 import SwiftUI
 import UIKit
@@ -24,106 +24,258 @@ struct PhotoSelection: Identifiable {
     let id: String
 }
 
+// Unsynced images have no server fallback. Keep cold originals in protected,
+// non-purgeable storage only for this process, opening files on demand.
+private actor ImageSpool {
+    static let shared = ImageSpool()
+    private let key = SymmetricKey(size: .bits256)
+    private let directory = URL.applicationSupportDirectory.appendingPathComponent("DotChat-ImageSpool", isDirectory: true)
+    private var ready = false
+
+    func cleanUpPreviousSession() {
+        if !ready, FileManager.default.fileExists(atPath: directory.path) { try? prepare() }
+    }
+
+    private func prepare() throws {
+        guard !ready else { return }
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var folder = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
+        // A previous process's random key is gone. Remove its orphaned files.
+        for name in try manager.contentsOfDirectory(atPath: directory.path) where UUID(uuidString: name) != nil {
+            try? manager.removeItem(at: directory.appendingPathComponent(name))
+        }
+        ready = true
+    }
+
+    func write(_ bytes: Data) throws -> UUID {
+        try prepare()
+        let id = UUID()
+        let box = try AES.GCM.seal(bytes, using: key, authenticating: Data(id.uuidString.utf8))
+        guard let encrypted = box.combined else { throw CocoaError(.fileWriteUnknown) }
+        try encrypted.write(to: directory.appendingPathComponent(id.uuidString),
+                            options: [.atomic, .completeFileProtectionUnlessOpen])
+        return id
+    }
+
+    func read(_ id: UUID) throws -> Data {
+        try Task.checkCancellation()
+        let data = try Data(contentsOf: directory.appendingPathComponent(id.uuidString))
+        let box = try AES.GCM.SealedBox(combined: data)
+        return try AES.GCM.open(box, using: key, authenticating: Data(id.uuidString.utf8))
+    }
+
+    func remove(_ id: UUID) {
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(id.uuidString))
+    }
+}
+
+// Decode only on demand. Serializing access to each original also prevents
+// a thumbnail and a lightbox from decoding the same base64 string twice.
+private actor ImageOriginal {
+    enum Storage: Sendable {
+        case encoded(String)
+        case bytes(Data)
+        case encrypted(UUID)
+    }
+
+    private var storage: Storage
+
+    init(_ storage: Storage) { self.storage = storage }
+
+    func read() async throws -> Data {
+        try Task.checkCancellation()
+        switch storage {
+        case .bytes(let bytes): return bytes
+        case .encoded(let value):
+            guard let bytes = Data(base64Encoded: value) else { throw APIError("图片数据无效") }
+            storage = .bytes(bytes)
+            return bytes
+        case .encrypted(let id):
+            return try await ImageSpool.shared.read(id)
+        }
+    }
+
+    func spill() async {
+        if case .encrypted = storage { return }
+        do {
+            let bytes = try await read()
+            let id = try await ImageSpool.shared.write(bytes)
+            storage = .encrypted(id)
+        } catch {
+            // Never discard the only copy if the device is locked or out of space.
+        }
+    }
+
+    deinit {
+        if case .encrypted(let id) = storage {
+            Task { await ImageSpool.shared.remove(id) }
+        }
+    }
+}
+
+// A gallery of large imports should not start a dozen ImageIO decoders at once.
+private actor ThumbnailDecoder {
+    func thumbnail(_ bytes: Data, pixels: Int) throws -> UIImage {
+        let image = try ImageGenService.downsample(bytes, maxDimension: pixels)
+        return UIImage(cgImage: image)
+    }
+
+    func preview(_ bytes: Data, pixels: Int) throws -> ImageCardPreview {
+        try ImageGenService.makePreview(bytes, maxDimension: pixels)
+    }
+}
+
 @MainActor final class MessageImageCache {
-    private let originals = NSCache<NSString, NSData>()
-    // A result with no server copy must survive ordinary NSCache eviction.
-    private var localImages: [String: Data] = [:]
-    private var seeds: [String: Task<Data?, Never>] = [:]
+    private let originals = NSCache<NSString, ImageOriginal>()
+    // Keep a handle for every unsynced file, but only the recent 24 MiB
+    // (at most six originals) remain resident after background writes.
+    private var localImages: [String: ImageOriginal] = [:]
+    private var resident: [(id: String, cost: Int)] = []
     private var generation = UUID()
+    private let decoder = ThumbnailDecoder()
     private let thumbnails = NSCache<NSString, UIImage>()
+    private let previews = NSCache<NSString, ImageCardPreview>()
 
     init() {
-        originals.totalCostLimit = 48 * 1024 * 1024
-        thumbnails.totalCostLimit = 32 * 1024 * 1024
+        originals.countLimit = 24
+        originals.totalCostLimit = 32 * 1024 * 1024
+        thumbnails.countLimit = 64
+        thumbnails.totalCostLimit = 16 * 1024 * 1024
+        previews.countLimit = 8
+        previews.totalCostLimit = 40 * 1024 * 1024
+        Task(priority: .utility) { await ImageSpool.shared.cleanUpPreviousSession() }
     }
 
     func clear() {
         generation = UUID()
-        for task in seeds.values { task.cancel() }
-        seeds.removeAll()
+        resident.removeAll()
         localImages.removeAll()
         originals.removeAllObjects()
         thumbnails.removeAllObjects()
+        previews.removeAllObjects()
     }
 
     func seed(_ body: Outgoing) {
         seed(body.attachments, chat: body.id, message: body.requestId, project: body.projectId)
     }
 
-    func seed(_ bytes: Data, for source: PhotoSource) {
-        localImages[source.id] = bytes
-        originals.setObject(bytes as NSData, forKey: source.id as NSString, cost: bytes.count)
+    func removeDraft(_ id: UUID) {
+        let key = id.uuidString as NSString
+        originals.removeObject(forKey: key)
+        thumbnails.removeObject(forKey: key)
     }
 
-    func releaseLocal(_ source: PhotoSource) { localImages[source.id] = nil }
-
-    func localImage(_ source: PhotoSource) -> UIImage? {
-        guard let bytes = localImages[source.id] else { return nil }
-        return UIImage(data: bytes)
+    func seed(_ image: GeneratedImage, for source: PhotoSource) {
+        keepLocal(ImageOriginal(.bytes(image.bytes)), id: source.id, cost: image.bytes.count)
+        previews.setObject(image.preview, forKey: source.id as NSString, cost: image.preview.cost)
     }
 
-    func seed(_ files: [Attachment], chat: String, message: String, project: String) {
-        for media in MessageMedia.images(files, project: project) {
-            guard let data = files[media.index].data else { continue }
-            let source = PhotoSource(chat: chat, message: message, media: media)
-            let key = source.id
-            let task = Task.detached(priority: .userInitiated) { Data(base64Encoded: data) }
-            seeds[key] = task
-            Task { [weak self] in
-                let bytes = await task.value
-                guard let self, !task.isCancelled else { return }
-                seeds[key] = nil
-                if let bytes { originals.setObject(bytes as NSData, forKey: key as NSString, cost: bytes.count) }
+    private func keepLocal(_ image: ImageOriginal, id: String, cost: Int) {
+        localImages[id] = image
+        resident.removeAll { $0.id == id }
+        resident.append((id, cost))
+        while resident.count > 6 || resident.reduce(0, { $0 + $1.cost }) > 24 * 1024 * 1024 {
+            let oldest = resident.removeFirst()
+            if let original = localImages[oldest.id] {
+                Task(priority: .utility) { await original.spill() }
             }
         }
     }
 
+    func releaseLocal(_ source: PhotoSource) {
+        guard let original = localImages.removeValue(forKey: source.id) else { return }
+        if let index = resident.firstIndex(where: { $0.id == source.id }) {
+            let entry = resident.remove(at: index)
+            originals.setObject(original, forKey: entry.id as NSString, cost: entry.cost)
+        }
+    }
+
+    func cachedPreview(_ source: PhotoSource) -> ImageCardPreview? {
+        previews.object(forKey: source.id as NSString)
+    }
+
+    func localImage(_ source: PhotoSource) -> UIImage? { cachedPreview(source)?.display }
+
+    func preview(_ source: PhotoSource, api: API) async throws -> ImageCardPreview {
+        if let cached = cachedPreview(source) { return cached }
+        let revision = generation
+        let bytes = try await original(source, api: api)
+        let result = try await decoder.preview(bytes, pixels: 1440)
+        try Task.checkCancellation()
+        guard revision == generation else { throw CancellationError() }
+        previews.setObject(result, forKey: source.id as NSString, cost: result.cost)
+        return result
+    }
+
+    func seed(_ files: [Attachment], chat: String, message: String, project: String,
+              draft: [DraftAttachment] = [], local: Bool = false) {
+        for media in MessageMedia.images(files, project: project) {
+            guard let encoded = files[media.index].data else { continue }
+            let source = PhotoSource(chat: chat, message: message, media: media)
+            // The caller snapshots the same draft before clearing its identities.
+            // Reuse decoded bytes, but leave the 68 pt thumbnail behind.
+            let cached = draft.indices.contains(media.index)
+                ? originals.object(forKey: draft[media.index].id.uuidString as NSString) : nil
+            let image = cached ?? ImageOriginal(.encoded(encoded))
+            if local { keepLocal(image, id: source.id, cost: encoded.utf8.count) }
+            else { originals.setObject(image, forKey: source.id as NSString, cost: encoded.utf8.count) }
+        }
+    }
+
     func original(_ source: PhotoSource, api: API) async throws -> Data {
+        try Task.checkCancellation()
         let key = source.id as NSString
-        if let local = localImages[source.id] { return local }
-        if let bytes = originals.object(forKey: key) { return bytes as Data }
         let revision = generation
         let data: Data
-        if let seed = seeds[source.id], let bytes = await seed.value {
-            data = bytes
+        if let image = localImages[source.id] ?? originals.object(forKey: key) {
+            data = try await image.read()
         } else if let encoded = source.base64 {
-            let decoded = await Task.detached(priority: .userInitiated) { Data(base64Encoded: encoded) }.value
-            guard let decoded else { throw APIError("图片数据无效") }
-            data = decoded
-        } else if let path = source.media.path, let project = source.media.projectId {
-            data = try await api.raw("/file", query: ["projectId": project, "path": path])
+            let image = ImageOriginal(.encoded(encoded))
+            originals.setObject(image, forKey: key, cost: encoded.utf8.count)
+            data = try await image.read()
         } else {
-            data = try await api.raw("/upload", query: ["chatId": source.chat, "messageId": source.message,
-                                                       "index": String(source.media.index)])
+            if let path = source.media.path, let project = source.media.projectId {
+                data = try await api.raw("/file", query: ["projectId": project, "path": path])
+            } else {
+                data = try await api.raw("/upload", query: ["chatId": source.chat, "messageId": source.message,
+                                                           "index": String(source.media.index)])
+            }
+            guard revision == generation else { throw CancellationError() }
+            originals.setObject(ImageOriginal(.bytes(data)), forKey: key, cost: data.count)
         }
+        try Task.checkCancellation()
         guard revision == generation else { throw CancellationError() }
-        originals.setObject(data as NSData, forKey: key, cost: data.count)
         return data
     }
 
-    func load(_ source: PhotoSource, api: API, full: Bool = false) async throws -> UIImage {
-        let key = source.id as NSString
-        if !full, let photo = thumbnails.object(forKey: key) { return photo }
+    func placeholder(_ source: PhotoSource) -> UIImage? {
+        thumbnails.object(forKey: source.id as NSString) ?? localImage(source)
+    }
+
+    func lightbox(_ source: PhotoSource, api: API) async throws -> ImageCardPreview {
         let revision = generation
         let bytes = try await original(source, api: api)
+        let image = try await decoder.preview(bytes, pixels: 3072)
         try Task.checkCancellation()
-        let image = try await Task.detached(priority: .userInitiated) { () throws -> UIImage in
-            if full, let original = UIImage(data: bytes) { return original }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: 640
-            ]
-            guard let src = CGImageSourceCreateWithData(bytes as CFData, nil),
-                  let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
-            else { throw APIError("无法读取图片") }
-            return UIImage(cgImage: thumb)
-        }.value
+        guard generation == revision else { throw CancellationError() }
+        return image
+    }
+
+    func load(_ source: PhotoSource, api: API, full: Bool = false, pixels: Int = 640) async throws -> UIImage {
+        if full { return try await lightbox(source, api: api).display }
+        let key = source.id as NSString
+        if let photo = thumbnails.object(forKey: key) { return photo }
+        let revision = generation
+        let bytes = try await original(source, api: api)
+        let image = try await decoder.thumbnail(bytes, pixels: min(720, max(1, pixels)))
         try Task.checkCancellation()
         guard revision == generation else { throw CancellationError() }
-        if !full {
-            thumbnails.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height) * 4)
+        if let cg = image.cgImage {
+            thumbnails.setObject(image, forKey: key, cost: cg.bytesPerRow * cg.height)
         }
         return image
     }
@@ -134,6 +286,7 @@ struct PhotoThumbnail: View {
     let source: PhotoSource
     let size: CGFloat
     let open: () -> Void
+    @Environment(\.displayScale) private var displayScale
     @State private var image: UIImage?
     @State private var failed = false
 
@@ -163,17 +316,27 @@ struct PhotoThumbnail: View {
         }
         .task(id: source.id) {
             failed = false
-            do { image = try await store.imageCache.load(source, api: store.api) }
-            catch { if !Task.isCancelled { failed = true } }
+            let pixels = Int(((size > 108 ? 240 : size) * displayScale).rounded(.up))
+            do {
+                let thumbnail = try await store.imageCache.load(source, api: store.api, pixels: pixels)
+                try Task.checkCancellation()
+                image = thumbnail
+            } catch { if !Task.isCancelled { failed = true } }
         }
+        .onDisappear { image = nil }
     }
 }
 
 struct ImageLightbox: View {
+    private struct SharedPhoto {
+        let id: String
+        let photo: ImageCardPreview
+    }
+
     let store: Store
     let selection: PhotoSelection
     @State private var current: String
-    @State private var shared: UIImage?
+    @State private var shared: SharedPhoto?
     @State private var saving = false
     @State private var savedID: String?
     @State private var saveError: String?
@@ -189,36 +352,8 @@ struct ImageLightbox: View {
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
-            TabView(selection: $current) {
-                ForEach(selection.photos) { source in
-                    PhotoPage(store: store, source: source, selected: current == source.id,
-                              share: { if current == source.id { shared = $0 } }, close: { dismiss() })
-                        .tag(source.id)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never)).ignoresSafeArea()
-            GlassEffectContainer(spacing: 12) {
-                HStack {
-                    Button("关闭", systemImage: "xmark") { dismiss() }
-                    Spacer()
-                    if selection.photos.count > 1,
-                       let index = selection.photos.firstIndex(where: { $0.id == current }) {
-                        Text("\(index + 1) / \(selection.photos.count)").monospacedDigit()
-                            .padding(.horizontal, 16).padding(.vertical, 8)
-                            .glassEffect(.regular, in: .capsule)
-                    }
-                    Spacer()
-                    if let shared {
-                        saveButton
-                        let image = Image(uiImage: shared)
-                        ShareLink(item: image, preview: SharePreview("图片", image: image)) {
-                            Label("分享", systemImage: "square.and.arrow.up")
-                        }
-                    } else { Color.clear.frame(width: 44, height: 44) }
-                }
-                .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
-                .padding(.horizontal, 16).padding(.top, 8)
-            }
+            pages
+            controls
         }
         .overlay(alignment: .bottom) { editBar }
         .environment(\.colorScheme, .dark)
@@ -229,8 +364,47 @@ struct ImageLightbox: View {
         .onDisappear { if focusAfterEdit { store.requestedInput += 1 } }
     }
 
+    private var pages: some View {
+        TabView(selection: $current) {
+            ForEach(selection.photos) { source in
+                PhotoPage(store: store, source: source, selected: current == source.id, share: { photo in
+                    guard current == source.id else { return }
+                    shared = photo.map { SharedPhoto(id: source.id, photo: $0) }
+                }, close: { dismiss() })
+                .tag(source.id)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never)).ignoresSafeArea()
+    }
+
+    private var controls: some View {
+        GlassEffectContainer(spacing: 12) {
+            HStack {
+                Button("关闭", systemImage: "xmark") { dismiss() }
+                Spacer()
+                if selection.photos.count > 1,
+                   let index = selection.photos.firstIndex(where: { $0.id == current }) {
+                    Text("\(index + 1) / \(selection.photos.count)").monospacedDigit()
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        .glassEffect(.regular, in: .capsule)
+                }
+                Spacer()
+                if let shared, shared.id == current {
+                    saveButton
+                    let image = Image(uiImage: shared.photo.original)
+                    let preview = Image(uiImage: shared.photo.display)
+                    ShareLink(item: image, preview: SharePreview("图片", image: preview)) {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }
+                } else { Color.clear.frame(width: 44, height: 44) }
+            }
+            .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
+            .padding(.horizontal, 16).padding(.top, 8)
+        }
+    }
+
     @ViewBuilder private var editBar: some View {
-        if shared != nil, let source = selection.photos.first(where: { $0.id == current }) {
+        if shared?.id == current, let source = selection.photos.first(where: { $0.id == current }) {
             GlassEffectContainer {
                 EditImageButton(store: store, source: source) {
                     focusAfterEdit = true
@@ -310,30 +484,32 @@ private struct PhotoPage: View {
     let store: Store
     let source: PhotoSource
     let selected: Bool
-    let share: (UIImage?) -> Void
+    let share: (ImageCardPreview?) -> Void
     let close: () -> Void
-    @State private var image: UIImage?
+    @State private var photo: ImageCardPreview?
     @State private var failed = false
 
     var body: some View {
         Group {
-            if let image { ZoomableImageView(image: image, close: close) }
+            if selected, let photo { ZoomableImageView(image: photo.display, close: close) }
             else if failed { Label(source.media.name, systemImage: "photo") }
-            else { ProgressView().tint(.white) }
+            else if let poster = store.imageCache.placeholder(source) {
+                Image(uiImage: poster).resizable().scaledToFit()
+            } else { ProgressView().tint(.white) }
         }
-        .onChange(of: selected, initial: true) { _, active in
-            if active { share(image) }
-        }
-        .task(id: source.id) {
-            guard image == nil else { return }
+        .task(id: selected ? source.id : nil) {
+            guard selected else { photo = nil; return }
+            share(photo)
+            guard photo == nil else { return }
             failed = false
             do {
-                let result = try await store.imageCache.load(source, api: store.api, full: true)
+                let result = try await store.imageCache.lightbox(source, api: store.api)
                 try Task.checkCancellation()
-                image = result
+                photo = result
                 share(result)
             } catch { if !Task.isCancelled { failed = true } }
         }
+        .onDisappear { photo = nil }
     }
 }
 

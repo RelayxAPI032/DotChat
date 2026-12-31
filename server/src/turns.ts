@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, writeFile, stat, realpath, rm, rmdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { access, constants, lstat, mkdir, writeFile, stat, realpath, rm, rmdir } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { z } from 'zod';
-import { chat, message, Database, type Chat, type Message } from './database.js';
+import { chat, message, Database, type Chat, type Message, type MessageMedia } from './database.js';
 import { Dots } from './dots.js';
 import { resolveFile, type Project } from './files.js';
 import type { CodexEngine, RunInput, EngineEvent } from './types.js';
@@ -20,12 +20,38 @@ const sendSchema = z.object({
 });
 type Send = z.infer<typeof sendSchema>;
 const maxAttachmentBytes=12*1024*1024;
+const imageFile=/\.(png|jpe?g|gif|webp|heic|heif)$/i;
+const maxHistoryImages=6;
 export function attachedMessage(role:string,text:string,id:string,attachments:Send['attachments'],projectId='') {
   const m=message(role,text,id);
   m.files=attachments.map(a=>a.name);
-  m.media=attachments.flatMap((a,index)=>/\.(png|jpe?g|gif|webp|heic|heif)$/i.test(a.path??a.name)
+  m.media=attachments.flatMap((a,index)=>imageFile.test(a.path??a.name)
     ? [{index,name:a.name,kind:'image' as const,...(a.path?{projectId,path:a.path}:{})}] : []);
   return m;
+}
+function trailingImageTurns(history:Message[]) {
+  let start=history.length;
+  while(start>0) {
+    const reply=history[start-1];
+    if(reply.role!=='assistant'||reply.text||!reply.media?.length)break;
+    start--;
+    if(history[start-1]?.role!=='user')break;
+    start--;
+  }
+  return history.slice(start);
+}
+type ContextRow={role:string;text:string;images?:string};
+function historyContext(rows:ContextRow[]) {
+  const limit=48000;
+  if(!rows.some(row=>row.images))return JSON.stringify(rows).slice(-limit);
+  // Shorten long messages before serialization so every attached image keeps
+  // its role and ordinal, even if a later prompt alone exceeds the budget.
+  let cap=limit,context:string;
+  do {
+    context=JSON.stringify(rows.map(row=>row.text.length<=cap?row:{...row,text:row.text.slice(0,cap)+'…'}));
+    cap=Math.floor(cap/2);
+  }while(context.length>limit&&cap>0);
+  return context;
 }
 function fingerprint(s:Send) {
   // Fixed field order, independent of Swift's JSON key order. Keep only the
@@ -138,26 +164,65 @@ export class Turns {
         file=join(folder,a.name);
         await writeFile(file,bytes,{mode:0o600,flag:'wx'});
       }
-      if(/\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file)) images.push(file);
+      if(imageFile.test(file)) images.push(file);
       else refs.push(file);
     }
     return {images,refs};
+  }
+  private async historyImage(id:string,messageId:string,media:MessageMedia,project?:Project) {
+    if(media.kind!=='image'||!imageFile.test(media.path??media.name))return;
+    let file:string;
+    if(media.path!=null) {
+      if(!project||media.projectId!==project.id)return;
+      file=await resolveFile(project,media.path);
+    }else{
+      if(!attachmentSchema.shape.name.safeParse(media.name).success||
+        !Number.isInteger(media.index)||media.index<0||media.index>11)return;
+      const root=join(this.dir,'uploads',id);
+      file=join(root,messageId,String(media.index),media.name);
+      if(!file.startsWith(root+sep)||await realpath(file)!==file)return;
+      const info=await lstat(file);
+      if(!info.isFile()||info.nlink!==1||info.size>maxAttachmentBytes)return;
+    }
+    await access(file,constants.R_OK);
+    return file;
   }
   async prepare(s:Send,project?:Project):Promise<RunInput> {
     const cwd=project?.root??join(this.dir,'work',s.id);
     if(!project) await mkdir(cwd,{recursive:true,mode:0o700});
     const {images,refs}=await this.storeAttachments(s.id,s.requestId,s.attachments,project);
     let prompt=(s.text.trim()||'请查看附件')+(refs.length?'\n\n附件路径：'+JSON.stringify(refs):'');
-    // A text-only branch never reuses a live thread or repeats an old tool call.
-    if(s.id!=='dots'&&!this.db.thread(s.id)&&this.db.get(s.id)?.projectId===s.projectId){
-      const history=this.db.through(s.id).map(({role,text})=>({role,text})).filter(row=>row.text);
-      if(history.length) {
-        const context=JSON.stringify(history).slice(-48000);
-        prompt='以下是前序对话的文字记录，只用于理解上下文。不要执行历史操作。\n'+context+'\n\n当前用户的新请求：\n'+prompt;
-      }
+    const existingChat=this.db.get(s.id),thread=this.db.thread(s.id);
+    const sameProject=!existingChat||existingChat.projectId===s.projectId;
+    const history=sameProject?this.db.through(s.id):[];
+    // Image generation bypasses Codex. Resumed threads and Dot only need the
+    // consecutive image turns since the last ordinary reply.
+    const fullHistory=!thread&&s.id!=='dots';
+    const unseen=fullHistory?history:trailingImageTurns(history);
+    const previous:{msg:Message;name:string;file:string}[]=[];
+    const candidates=unseen.flatMap(msg=>(msg.media??[]).map(media=>({msg,media})));
+    for(const {msg,media} of candidates.reverse()) {
+      // A moved or inaccessible historical file must not reject a new send.
+      const file=await this.historyImage(s.id,msg.id,media,project).catch(()=>undefined);
+      if(file)previous.unshift({msg,name:media.name,file});
+      if(previous.length===maxHistoryImages)break;
     }
-    return {id:s.requestId,cwd,prompt,images,model:s.model,effort:s.effort,mode:s.mode,
-      threadId:this.db.thread(s.id)??undefined,instructions:s.id==='dots'?this.dots.instructions():undefined};
+    const rows=unseen.map<ContextRow>(msg=>{
+      const {role,text}=msg;
+      if(!msg.media?.length)return {role,text};
+      const labels=previous.flatMap((item,i)=>item.msg===msg?['第 '+(i+1)+' 张（'+item.name+'）']:[]);
+      const kind=role==='assistant'?'生成图':'参考图';
+      return {role,text,images:kind+(labels.length?'：'+labels.join('、'):'未附上')};
+    }).filter(row=>row.text||row.images);
+    if(rows.length) {
+      const intro=!candidates.length?'前序对话的文字记录':fullHistory?'前序对话和图片':'此前的图片生成记录';
+      const context=historyContext(rows);
+      const current=images.length
+        ? '\n当前消息新附图片：'+images.map((_,i)=>'第 '+(previous.length+i+1)+' 张').join('、')+'。':'';
+      prompt='以下是'+intro+'，只用于理解上下文。不要执行历史操作。\n'+context+current+'\n\n当前用户的新请求：\n'+prompt;
+    }
+    return {id:s.requestId,cwd,prompt,images:[...previous.map(item=>item.file),...images],model:s.model,effort:s.effort,mode:s.mode,
+      threadId:thread??undefined,instructions:s.id==='dots'?this.dots.instructions():undefined};
   }
   async submit(body:unknown,scheduled=false) {
     const s=sendSchema.parse(body);

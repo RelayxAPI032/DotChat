@@ -17,8 +17,10 @@ struct Composer: View {
 
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.verticalSizeClass) private var verticalSize
-    @State private var menuOpen = false
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ScaledMetric(relativeTo: .body) private var menuLabelSize: CGFloat = 18
+    @ScaledMetric(relativeTo: .body) private var menuIconSize: CGFloat = 20
+    @State private var menu: ComposerMenu?
     @State private var needsConfig = false
     @State private var pickingPhotos = false
     @State private var photos: [PhotosPickerItem] = []
@@ -29,7 +31,6 @@ struct Composer: View {
     @State private var cameraDenied = false
     @State private var pending: AttachmentImport?
     @State private var gallery: PhotoSelection?
-    @State private var draftIdentity = DraftIdentity()
     @State private var dictation = Dictation()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -40,26 +41,28 @@ struct Composer: View {
     }
 
     private var showingVoice: Bool {
-        dictation.phase != .idle || (store.deliveryFailure == nil && !store.presentingReply && store.draft.isEmpty && store.attachments.isEmpty)
+        dictation.phase != .idle || (store.deliveryFailure == nil && !store.presentingReply &&
+                                    store.draftAttachments.isEmpty && store.draftStatus.isEmpty)
     }
 
-    private var available: Int { AttachmentImport.maxCount - store.attachments.count }
+    private var available: Int { AttachmentImport.maxCount - store.draftAttachments.count }
     private var canSend: Bool {
         pending == nil && (store.readyForInput || (store.api.token.isEmpty && (store.imageMode || requestPairing != nil)))
-            && (!store.attachments.isEmpty || store.draft.contains { !$0.isWhitespace })
+            && (!store.draftAttachments.isEmpty || store.draftStatus.hasText)
     }
 
     var body: some View {
         inputBarWithPresentations
-            .onChange(of: store.current.id) { menuOpen = false; pending = nil; dictation.cancel() }
-            .onChange(of: ObjectIdentifier(store)) { dictation.cancel() }
-            .onChange(of: active) { _, visible in if !visible { menuOpen = false; dictation.cancel() } }
+            .onChange(of: store.current.id) { menu = nil; pending = nil; dictation.cancel() }
+            .onChange(of: ObjectIdentifier(store)) { menu = nil; dictation.cancel() }
+            .onChange(of: active) { _, visible in if !visible { menu = nil; dictation.cancel() } }
             .onChange(of: reduced) { _, value in dictation.reduced = value }
             .onChange(of: scenePhase) { _, p in
-                if p == .background { menuOpen = false; dictation.cancel() }
+                if p == .background { menu = nil; dictation.cancel() }
                 if p == .active { openingSettings = false }
             }
             .onDisappear {
+                menu = nil
                 dictation.cancel()
                 if gallery == nil && !takingPhoto && !pickingFiles && !pickingPhotos && !openingSettings {
                     systemInteraction = false
@@ -73,9 +76,6 @@ struct Composer: View {
     private var inputBarWithPresentations: some View {
         importControls
         .fullScreenCover(item: $gallery) { ImageLightbox(store: store, selection: $0) }
-        .onChange(of: store.attachments.isEmpty) { _, empty in
-            if empty { draftIdentity.clear() }
-        }
         .onChange(of:interactingWithSystem) { _, value in systemInteraction = value }
     }
 
@@ -123,7 +123,7 @@ struct Composer: View {
             let files = try await job.read()
             guard !Task.isCancelled, job.id == pending?.id, job.chat == store.current.id else { return }
             try AttachmentImport.validate(store.attachments + files)
-            store.attachments.append(contentsOf: files)
+            store.draftAttachments.append(contentsOf: files.map { DraftAttachment(file: $0) })
         } catch {
             guard !Task.isCancelled, job.id == pending?.id else { return }
             store.error = (error as? AttachmentImport.Failure)?.message ?? "无法读取附件，请重新选择。"
@@ -133,63 +133,63 @@ struct Composer: View {
 
     private var commandControls: some View {
         inputBar
-            .onChange(of: focus.wrappedValue) { _, focused in if focused { menuOpen = false } }
-            .onChange(of: store.draft) { _, value in
-                if menuOpen { menuOpen = false }
-                if value.hasPrefix("/生图"), value.dropFirst(3).first?.isWhitespace == true { useImageCommand() }
-            }
-            .sensoryFeedback(.selection, trigger: menuOpen)
+            .onChange(of: focus.wrappedValue) { _, focused in if focused && menu == .add { menu = nil } }
+            .sensoryFeedback(.selection, trigger: menu) { _, next in next != nil }
             .alert("尚未配置图像生成", isPresented: $needsConfig) {
                 Button("前往「我的」", action: showSettings)
                 Button("取消", role: .cancel) {}
             } message: { Text("请先在「我的 → 图像生成」中填写 API 地址和密钥") }
     }
 
-    private func useImageCommand() {
-        guard store.draft.hasPrefix("/生图") else { return }
-        store.imageMode = true
-        store.draft = String(store.draft.dropFirst(3).drop(while: { $0.isWhitespace }))
+    private var showingChips: Bool {
+        store.imageMode || store.deepThinking || store.webSearchMode || store.draftStatus.isImageCommand
     }
 
-    private var placeholder: String {
-        if store.imageMode { return "描述你想生成的画面…" }
-        return store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex"
+    private var modeChips: some View {
+        ScrollView(.horizontal) {
+            GlassEffectContainer(spacing: 4) {
+                HStack(spacing: 8) {
+                    if store.imageMode || store.draftStatus.isImageCommand {
+                        let title = store.draftAttachments.isEmpty ? "创建图像" : "编辑图像"
+                        modeChip(title, symbol: "photo.fill", tint: .blue, active: store.imageMode) {
+                            if store.imageMode { store.imageMode = false }
+                            else { store.useImageCommand() }
+                        }
+                    }
+                    if store.deepThinking {
+                        modeChip("思考", symbol: "brain", tint: .indigo) { store.deepThinking = false }
+                    }
+                    if store.webSearchMode {
+                        modeChip("搜索", symbol: "globe", tint: .teal) { store.webSearchMode = false }
+                    }
+                }
+                .padding(.horizontal, 9)
+            }
+        }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var inputField: some View {
-        let centered = !store.imageMode && store.current.id == "dots" && store.draft.isEmpty && !focus.wrappedValue
-        let short = verticalSize == .compact || typeSize.isAccessibilitySize
-        return TextField(placeholder, text: $store.draft, axis: .vertical)
-            .focused(focus)
-            .multilineTextAlignment(centered ? .center : .leading)
-            .textFieldStyle(.plain)
-            .font(.body)
-            .lineLimit(1...(short ? 2 : 6))
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.leading, 1)
-            .disabled(dictation.phase != .idle)
-            .animation(reduced || dictation.phase == .idle ? nil : .snappy(duration: 0.18), value: store.draft)
-    }
-
-    private var imageChip: some View {
+    private func modeChip(_ title: String, symbol: String, tint: Color, active: Bool = true,
+                          perform: @escaping () -> Void) -> some View {
         Button {
-            if store.imageMode { store.imageMode = false }
-            else { useImageCommand() }
+            perform()
             focus.wrappedValue = true
         } label: {
-            HStack(spacing: 7) {
-                Label(store.attachments.isEmpty ? "创建图像" : "编辑图像", systemImage: "photo.fill")
-                if store.imageMode { Image(systemName: "xmark").font(.caption.bold()) }
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                Text(title)
+                if active { Image(systemName: "xmark").font(.caption.bold()) }
             }
-            .font(.subheadline.weight(.medium)).foregroundStyle(.blue)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(contrast == .increased ? Color.primary : tint)
             .padding(.horizontal, 12).padding(.vertical, 7)
-            .glassEffect(.regular.tint(.blue.opacity(0.12)), in: .capsule)
+            .glassEffect(.regular.tint(tint.opacity(0.12)).interactive(), in: .capsule)
             .frame(minHeight: 44).contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(store.imageMode ? (store.attachments.isEmpty ? "退出创建图像" : "退出编辑图像") : "进入创建图像")
-        .padding(.leading, 9).frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel(active ? "关闭\(title)" : "进入\(title)")
     }
 
     @ViewBuilder private var leadingControl: some View {
@@ -206,15 +206,16 @@ struct Composer: View {
     }
 
     private var canSteer: Bool {
-        !store.imageMode && !store.generatingImage && !store.draft.hasPrefix("/生图") &&
+        !store.imageMode && !store.generatingImage && store.draftAttachments.isEmpty &&
         dictation.phase == .idle && store.current.status == "running" && store.messages.last?.role == "assistant" &&
-        store.deliveryFailure == nil && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty
+        store.deliveryFailure == nil && store.draftStatus.hasText && !store.draftStatus.hasImagePrefix
     }
 
     private var inputRow: some View {
         HStack(alignment: .bottom, spacing: 2) {
             leadingControl
-            inputField
+            ComposerTextField(store: store, active: active, dictating: dictation.phase != .idle,
+                              focus: focus, menu: $menu)
             if canSteer {
                 Button("追加指令", systemImage: "arrow.turn.down.right") { store.steer() }
                     .labelStyle(.iconOnly).buttonStyle(.plain)
@@ -233,24 +234,28 @@ struct Composer: View {
     }
 
     private var inputBar: some View {
-        let expanded = menuOpen && active
-        let close: @MainActor () -> Void = { menuOpen = false }
-        let makeCard: @MainActor (CGFloat) -> AnyView = { height in AnyView(menuCard(height: height)) }
-        return GlassEffectContainer(spacing: 6) {
-            VStack(spacing: 0) {
-                if !store.attachments.isEmpty || pending != nil { attachments }
-                if store.imageMode || store.draft == "/生图" { imageChip }
-                inputRow
+        let presented = active ? menu : nil
+        let close: @MainActor () -> Void = { menu = nil }
+        let makeCard: @MainActor (ComposerMenu, CGSize) -> AnyView = { kind, bounds in
+            AnyView(menuCard(kind: kind, bounds: bounds))
+        }
+        return GlassEffectContainer(spacing: 4) {
+            VStack(spacing: 7) {
+                if store.imageMode {
+                    ImageQuickOptions(options: $store.imageOptions)
+                        .transition(.opacity)
+                }
+                inputPanel
             }
-            .padding(3)
-            .glassEffect(.regular, in: .rect(cornerRadius: 26))
         }
         .anchorPreference(key: ComposerMenuKey.self, value: .bounds) { anchor in
-            guard expanded else { return nil }
-            return ComposerMenuPresentation(anchor: anchor, dismiss: close, card: makeCard)
+            guard let presented else { return nil }
+            return ComposerMenuPresentation(kind: presented, anchor: anchor, dismiss: close, card: makeCard)
         }
         .padding(.horizontal, typeSize.isAccessibilitySize ? 10 : 18)
         .padding(.vertical, 5)
+        .animation(reduced ? nil : .spring(duration: 0.26, bounce: 0), value: store.imageMode)
+        .animation(reduced ? nil : .snappy(duration: 0.2), value: showingChips)
         .sensoryFeedback(trigger: dictation.feedback) { _, feedback in
             // SwiftUI's .start and .stop only play on watchOS.
             switch feedback {
@@ -264,13 +269,26 @@ struct Composer: View {
         }
     }
 
+    private var inputPanel: some View {
+        VStack(spacing: 0) {
+            if !store.draftAttachments.isEmpty || pending != nil {
+                DraftAttachmentStrip(store: store, focus: focus, pending: $pending, gallery: $gallery)
+            }
+            if showingChips { modeChips }
+            inputRow
+        }
+        .padding(3)
+        .glassEffect(.regular, in: .rect(cornerRadius: 26))
+    }
+
     private struct ImportKey: Equatable {
         let job: UUID?
         let owner: ObjectIdentifier
     }
 
     private var addButton: some View {
-        Button { menuOpen.toggle() } label: {
+        let menuOpen = menu != nil
+        return Button { menu = menuOpen ? nil : .add } label: {
             Image(systemName: "plus")
                 .font(.title2.weight(.medium))
                 .rotationEffect(.degrees(menuOpen && !reduced ? 45 : 0))
@@ -280,20 +298,32 @@ struct Composer: View {
                 .contentShape(Circle())
         }
         .buttonStyle(PressFeedback())
-        .accessibilityLabel(menuOpen ? "关闭添加菜单" : "添加附件或创建图像")
+        .accessibilityLabel(menuOpen ? "关闭菜单" : "添加附件或插件")
         .accessibilityValue(menuOpen ? "已展开" : "已折叠")
     }
 
-    private func menuCard(height: CGFloat) -> some View {
-        GlassEffectContainer {
+    private func menuCard(kind: ComposerMenu, bounds: CGSize) -> some View {
+        let preferred: CGFloat = typeSize.isAccessibilitySize ? 292 : 276
+        let width = kind == .plugins ? bounds.width : min(preferred, bounds.width)
+        return GlassEffectContainer {
             ViewThatFits(in: .vertical) {
-                menuItems.fixedSize(horizontal: false, vertical: true)
-                ScrollView { menuItems }.scrollBounceBehavior(.basedOnSize).frame(height: height)
+                menuContent(kind).fixedSize(horizontal: false, vertical: true)
+                ScrollView { menuContent(kind) }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: bounds.height)
             }
-            .frame(width: typeSize.isAccessibilitySize ? 270 : 240)
-            .glassEffect(.regular, in: .rect(cornerRadius: 28))
+            .frame(width: width)
+            .glassEffect(.regular, in: .rect(cornerRadius: kind == .add ? 34 : 28))
         }
-        .accessibilityAction(.escape) { menuOpen = false }
+        .accessibilityAction(.escape) { menu = nil }
+        .onChange(of: bounds.height < 80, initial: true) { _, cramped in
+            if cramped && focus.wrappedValue { focus.wrappedValue = false }
+        }
+    }
+
+    @ViewBuilder private func menuContent(_ kind: ComposerMenu) -> some View {
+        if kind == .add { menuItems }
+        else { pluginItems }
     }
 
     private var menuItems: some View {
@@ -302,35 +332,90 @@ struct Composer: View {
             menuItem("相机", "camera", disabled: blocked) { Task { await openCamera() } }
             menuItem("照片", "photo.on.rectangle", disabled: blocked) { pickingPhotos = true }
             menuItem("文件", "paperclip", disabled: blocked) { pickingFiles = true }
-            menuItem("创建图像", "wand.and.stars", selected: store.imageMode) {
-                store.imageMode.toggle()
+            menuItem("插件", "at") { menu = .plugins }
+            menuItem("深入思考", "brain", selected: store.deepThinking) {
+                store.deepThinking.toggle()
                 focus.wrappedValue = true
             }
-            if store.current.id != "dots" {
-                menuItem("服务器文件", "server.rack", disabled: blocked, perform: showFiles)
-                menuItem("选择项目", "folder", perform: showProjects)
-            }
         }
-        .padding(.vertical, 10).padding(.horizontal, 14)
+        .padding(.vertical, 14).padding(.horizontal, 18)
     }
 
     private func menuItem(_ title: String, _ icon: String, disabled: Bool = false, selected: Bool = false,
                           perform: @escaping () -> Void) -> some View {
         Button {
-            menuOpen = false
+            menu = nil
             perform()
         } label: {
-            HStack(spacing: 13) {
-                Image(systemName: icon).font(.system(size: 18, weight: .medium))
-                    .frame(width: 36, height: 36).background(Color.primary.opacity(0.08), in: .circle)
-                Text(title).font(.body.weight(.medium)).multilineTextAlignment(.leading)
+            HStack(spacing: 14) {
+                Image(systemName: icon).font(.system(size: min(28, menuIconSize), weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .background(Color.primary.opacity(contrast == .increased ? 0.15 : 0.07), in: .circle)
+                    .accessibilityHidden(true)
+                Text(title).font(.system(size: menuLabelSize, weight: .medium))
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if selected { Image(systemName: "checkmark").foregroundStyle(.blue) }
             }
             .foregroundStyle(.primary)
-            .frame(minHeight: 52).contentShape(Rectangle())
+            .frame(minHeight: 60).contentShape(Rectangle())
         }
-        .buttonStyle(PressFeedback())
+        .buttonStyle(ComposerMenuRowStyle())
+        .disabled(disabled).opacity(disabled ? 0.45 : 1)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var pluginItems: some View {
+        VStack(spacing: 2) {
+            plugin("创建图像", "photo.fill", tint: .blue, selected: store.imageMode) {
+                store.imageMode = true
+                focus.wrappedValue = true
+            }
+            if store.current.id != "dots" {
+                plugin("服务器文件", "server.rack", tint: .indigo, disabled: available <= 0 || pending != nil) {
+                    focus.wrappedValue = false
+                    showFiles()
+                }
+                plugin("选择项目", "folder.fill", tint: .orange) {
+                    focus.wrappedValue = false
+                    showProjects()
+                }
+            }
+            plugin("深入思考", "brain", tint: .purple, selected: store.deepThinking) {
+                store.deepThinking.toggle()
+                focus.wrappedValue = true
+            }
+            plugin("搜索", "globe", tint: .teal, selected: store.webSearchMode) {
+                store.webSearchMode.toggle()
+                focus.wrappedValue = true
+            }
+        }
+        .padding(9)
+    }
+
+    private func plugin(_ title: String, _ icon: String, tint: Color, selected: Bool = false, disabled: Bool = false,
+                        perform: @escaping () -> Void) -> some View {
+        Button {
+            menu = nil
+            if isPluginTrigger(store.draft) { store.draft = "" }
+            perform()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.title3.weight(.medium)).foregroundStyle(tint)
+                    .frame(width: 28).accessibilityHidden(true)
+                Text(title).font(.body.weight(.medium)).foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 2)
+                Text("插件").font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 13).padding(.vertical, 6)
+            .frame(minHeight: 53)
+            .background(Color.primary.opacity(selected ? (contrast == .increased ? 0.16 : 0.08) : 0),
+                        in: .rect(cornerRadius: 19))
+            .contentShape(.rect(cornerRadius: 19))
+        }
+        .buttonStyle(ComposerMenuRowStyle())
         .disabled(disabled).opacity(disabled ? 0.45 : 1)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -364,12 +449,13 @@ struct Composer: View {
     }
 
     private func submit() {
-        menuOpen = false
-        useImageCommand()
+        menu = nil
+        store.useImageCommand()
         if store.imageMode {
-            guard store.draft.contains(where: { !$0.isWhitespace }) else { focus.wrappedValue = true; return }
+            guard store.draftStatus.hasText else { focus.wrappedValue = true; return }
             guard store.imageConfig.configured else { needsConfig = true; return }
             focus.wrappedValue = false
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.72)
             store.generateImage()
         } else if store.api.token.isEmpty {
             requestPairing?()
@@ -400,104 +486,6 @@ struct Composer: View {
         .disabled(store.deliveryFailure == nil && !busy && !canSend)
     }
 
-    // A file picker can supply different photos with the same name and length.
-    // Compare only matching candidates and keep identities for the current strip.
-    private final class DraftIdentity {
-        private var previous: [DraftItem] = []
-
-        func items(_ files: [Attachment], chat: String, project: String) -> [DraftItem] {
-            var remaining = previous
-            let images = MessageMedia.images(files, project: project)
-            previous = files.enumerated().map { index, file in
-                let key = "\(chat)/draft/\(project)/\(file.path ?? file.name)/\(file.data?.utf8.count ?? 0)"
-                let id: String
-                if let match = remaining.firstIndex(where: { $0.key == key && $0.file == file }) {
-                    id = remaining.remove(at: match).id
-                } else {
-                    id = "\(key)/\(UUID().uuidString)"
-                }
-                let photo = images.first(where: { $0.index == index }).map { media in
-                    PhotoSource(chat: chat, message: "draft", media: media, base64: file.data, draftKey: id)
-                }
-                return DraftItem(id: id, key: key, index: index, file: file, photo: photo)
-            }
-            return previous
-        }
-
-        func clear() { previous.removeAll() }
-    }
-
-    private struct DraftItem: Identifiable {
-        let id: String
-        let key: String
-        let index: Int
-        let file: Attachment
-        let photo: PhotoSource?
-    }
-
-    private var attachments: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                if pending != nil {
-                    Button { pending = nil } label: {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text("取消导入")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                }
-                let items = draftIdentity.items(store.attachments, chat: store.current.id, project: store.current.projectId)
-                let photos = items.compactMap(\.photo)
-                ForEach(items) { item in
-                    let index = item.index
-                    let attachment = item.file
-                    if let source = item.photo {
-                        PhotoThumbnail(store: store, source: source, size: 68) {
-                            focus.wrappedValue = false
-                            gallery = PhotoSelection(photos: photos, id: source.id)
-                        }
-                        .id(source.id)
-                        .overlay(alignment: .topTrailing) {
-                            Button {
-                                if store.attachments.indices.contains(index) { store.attachments.remove(at: index) }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
-                                    .foregroundStyle(.white, .black.opacity(0.7)).font(.title3)
-                                    .frame(width: 36, height: 36).contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityLabel("移除附件 \(attachment.name)")
-                        }
-                    } else {
-                        HStack(spacing: 5) {
-                            Image(systemName: attachment.path == nil ? "paperclip" : "server.rack")
-                            Text(verbatim: attachment.name)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: 140)
-                            Button {
-                                if store.attachments.indices.contains(index) {
-                                    store.attachments.remove(at: index)
-                                }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("移除附件 \(attachment.name)")
-                        }
-                        .font(.subheadline)
-                        .padding(.leading, 12)
-                        .background(.quaternary, in: Capsule())
-                    }
-                }
-            }
-            .padding(.horizontal, 8)
-        }
-        .scrollIndicators(.hidden)
-        .padding(.top, 6)
-    }
-
     private func openCamera() async {
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
             store.error = "此设备无法使用相机，请从照片中选择。"
@@ -518,7 +506,205 @@ struct Composer: View {
             store.error = AttachmentImport.Failure.count.message
             return
         }
-        pending = AttachmentImport(chat: store.current.id, items: items, existing: store.attachments)
+        pending = AttachmentImport(chat: store.current.id, items: items, existing: store.attachments,
+                                   forEdit: store.imageMode)
+    }
+}
+
+private func isPluginTrigger(_ text: String) -> Bool { text == "@" || text == "＠" }
+
+private extension Store {
+    func useImageCommand() {
+        guard draftStatus.hasImagePrefix else { return }
+        imageMode = true
+        draft = String(draft.dropFirst(3).drop(while: { $0.isWhitespace }))
+    }
+}
+
+// Keep the live text observation here. The surrounding glass, menus and
+// thumbnails have no dependency on individual keystrokes or dictation ticks.
+private struct ComposerTextField: View {
+    let store: Store
+    let active: Bool
+    let dictating: Bool
+    var focus: FocusState<Bool>.Binding
+    @Binding var menu: ComposerMenu?
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    private var placeholder: String {
+        if store.imageMode { return "描述你想生成的画面…" }
+        return store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex"
+    }
+
+    private var input: Binding<String> {
+        Binding(get: { store.draft }, set: { value in
+            guard value != store.draft else { return }
+            if active, store.draft.isEmpty, isPluginTrigger(value) { menu = .plugins }
+            else if menu != nil { menu = nil }
+            store.draft = value
+        })
+    }
+
+    var body: some View {
+        let centered = !store.imageMode && store.current.id == "dots" && store.draft.isEmpty && !focus.wrappedValue
+        let short = verticalSize == .compact || typeSize.isAccessibilitySize
+        TextField(placeholder, text: input, axis: .vertical)
+            .focused(focus)
+            .multilineTextAlignment(centered ? .center : .leading)
+            .textFieldStyle(.plain)
+            .font(.body)
+            .lineLimit(1...(short ? 2 : 6))
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.leading, 1)
+            .disabled(dictating)
+            .animation(reduced || !dictating ? nil : .snappy(duration: 0.18), value: store.draft)
+            .onChange(of: store.draft) { _, value in
+                if menu != nil, !isPluginTrigger(value) { menu = nil }
+                if value.hasPrefix("/生图"), value.dropFirst(3).first?.isWhitespace == true {
+                    store.useImageCommand()
+                }
+            }
+    }
+}
+
+private struct DraftAttachmentStrip: View {
+    let store: Store
+    var focus: FocusState<Bool>.Binding
+    @Binding var pending: AttachmentImport?
+    @Binding var gallery: PhotoSelection?
+
+    var body: some View {
+        let items = store.draftAttachments
+        let photos = photoSources(items)
+        let byIndex = Dictionary(uniqueKeysWithValues: photos.map { ($0.media.index, $0) })
+        ScrollView(.horizontal) {
+            LazyHStack(spacing: 6) {
+                if pending != nil { cancelImport }
+                ForEach(items.enumerated(), id: \.element.id) { index, item in
+                    if let source = byIndex[index] {
+                        thumbnail(item, source: source, photos: photos)
+                    } else {
+                        fileChip(item)
+                    }
+                }
+            }
+            .frame(minHeight: photos.isEmpty ? 44 : 68)
+            .padding(.horizontal, 8)
+        }
+        .scrollIndicators(.hidden)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, 6)
+    }
+
+    private func photoSources(_ items: [DraftAttachment]) -> [PhotoSource] {
+        let media = MessageMedia.images(items.map(\.file), project: store.current.projectId)
+        return media.map { entry in
+            let item = items[entry.index]
+            return PhotoSource(chat: store.current.id, message: "draft", media: entry,
+                               base64: item.file.data, draftKey: item.id.uuidString)
+        }
+    }
+
+    private var cancelImport: some View {
+        Button { pending = nil } label: {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("取消导入")
+            }
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private func remove(_ id: UUID) {
+        store.draftAttachments.removeAll { $0.id == id }
+    }
+
+    private func thumbnail(_ item: DraftAttachment, source: PhotoSource, photos: [PhotoSource]) -> some View {
+        PhotoThumbnail(store: store, source: source, size: 68) {
+            focus.wrappedValue = false
+            gallery = PhotoSelection(photos: photos, id: source.id)
+        }
+        .overlay(alignment: .topTrailing) {
+            Button { remove(item.id) } label: {
+                Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .black.opacity(0.7)).font(.title3)
+                    .frame(width: 36, height: 36).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("移除附件 \(item.file.name)")
+        }
+    }
+
+    private func fileChip(_ item: DraftAttachment) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: item.file.path == nil ? "paperclip" : "server.rack")
+            Text(verbatim: item.file.name)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 140)
+            Button { remove(item.id) } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除附件 \(item.file.name)")
+        }
+        .font(.subheadline)
+        .padding(.leading, 12)
+        .background(.quaternary, in: Capsule())
+    }
+}
+
+private struct ComposerMenuRowStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(Color.primary.opacity(configuration.isPressed ? 0.09 : 0), in: .rect(cornerRadius: 19))
+            .scaleEffect(!reduced && configuration.isPressed ? 0.985 : 1)
+            .animation(reduced ? nil : .snappy(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+private struct ImageQuickOptions: View {
+    @Binding var options: ImageOptions
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            controls.fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) { controls }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .scrollIndicators(.hidden)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 5)
+        .glassEffect(.regular, in: .capsule)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("图像选项")
+        .sensoryFeedback(.selection, trigger: options)
+    }
+
+    private var controls: some View {
+        HStack(spacing: 0) {
+            ImageAspectMenu(options: $options, compact: true)
+            Divider().frame(height: 16)
+            ImageResolutionMenu(options: $options, compact: true)
+            Divider().frame(height: 16)
+            Menu {
+                Picker("思考强度", selection: $options.thinkingEffort) {
+                    ForEach(ImageEffort.allCases, id: \.self) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+            } label: {
+                ImageOptionLabel(title: options.thinkingEffort.title, icon: "brain", compact: true)
+            }
+            .accessibilityLabel("思考强度")
+            .accessibilityValue(options.thinkingEffort.title)
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -546,6 +732,7 @@ private struct AttachmentImport: Sendable {
     let chat: String
     let items: [Item]
     let existing: [Attachment]
+    let forEdit: Bool
 
     // Project-relative references have no local payload. The server checks their size.
     private static func byteCount(_ files: [Attachment]) -> Int {
@@ -571,34 +758,46 @@ private struct AttachmentImport: Sendable {
             let bytes: Data
             switch item {
             case .file(let url):
-                name = url.lastPathComponent
-                bytes = try Self.file(url, limit: remaining)
+                if forEdit, MessageMedia.isImage(url.lastPathComponent) {
+                    let data = try Self.file(url, limit: Self.maxBytes)
+                    name = url.deletingPathExtension().lastPathComponent + ".jpg"
+                    bytes = try await ImageGenService.referenceJPEG(data)
+                } else {
+                    name = url.lastPathComponent
+                    bytes = try Self.file(url, limit: remaining)
+                }
             case .photo(let photo):
-                guard let data = try await photo.loadTransferable(type: Data.self),
-                      let source = CGImageSourceCreateWithData(data as CFData, nil),
-                      let type = CGImageSourceGetType(source).map({ UTType($0 as String) }),
-                      let ext = type?.preferredFilenameExtension else { throw Failure.read }
+                guard let data = try await photo.loadTransferable(type: Data.self) else { throw Failure.read }
                 let base = "照片-\(UUID().uuidString.prefix(8))"
-                if ["jpeg","jpg","png","webp","gif"].contains(ext.lowercased()) && data.count <= remaining {
+                if forEdit {
+                    name = base + ".jpg"
+                    bytes = try await ImageGenService.referenceJPEG(data)
+                } else if let source = CGImageSourceCreateWithData(data as CFData, nil),
+                          let type = CGImageSourceGetType(source).map({ UTType($0 as String) }),
+                          let ext = type?.preferredFilenameExtension,
+                          ["jpeg","jpg","png","webp","gif"].contains(ext.lowercased()), data.count <= remaining {
                     name = base + "." + ext
                     bytes = data
                 } else {
                     // Decode HEIC/RAW directly to a bounded thumbnail, preserving the orientation.
-                    let options: [CFString:Any] = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 3072
-                    ]
-                    guard let image = CGImageSourceCreateThumbnailAtIndex(source,0,options as CFDictionary),
-                          let jpeg = UIImage(cgImage:image).jpegData(compressionQuality:0.9) else { throw Failure.read }
+                    let image = try ImageGenService.downsample(data, maxDimension: 3072)
+                    guard let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.9) else { throw Failure.read }
                     name = base + ".jpg"
                     bytes = jpeg
                 }
             case .capture(let image):
-                guard let data = image.jpegData(compressionQuality: 0.9) else { throw Failure.read }
                 name = "拍照-\(UUID().uuidString.prefix(8)).jpg"
-                bytes = data
+                if forEdit, let thumbnail = image.preparingThumbnail(of: CGSize(width: 2048, height: 2048)),
+                   let jpeg = thumbnail.jpegData(compressionQuality: 0.88) {
+                    bytes = jpeg
+                } else {
+                    // Some camera images have no backing image source for UIKit's thumbnail API.
+                    guard let data = image.jpegData(compressionQuality: 0.9) else { throw Failure.read }
+                    if forEdit { bytes = try await ImageGenService.referenceJPEG(data) }
+                    else { bytes = data }
+                }
             }
+            try Task.checkCancellation()
             guard bytes.count <= remaining else { throw Failure.size }
             remaining -= bytes.count
             files.append(Attachment(name: name, data: bytes.base64EncodedString()))
@@ -655,10 +854,13 @@ private struct CameraPicker: UIViewControllerRepresentable {
 
 // Pass the composer's anchor up to the screen, outside the safe-area inset.
 // The card and backdrop have no effect on text field or transcript layout.
+private enum ComposerMenu: Hashable, Sendable { case add, plugins }
+
 private struct ComposerMenuPresentation {
+    let kind: ComposerMenu
     let anchor: Anchor<CGRect>
     let dismiss: @MainActor () -> Void
-    let card: @MainActor (CGFloat) -> AnyView
+    let card: @MainActor (ComposerMenu, CGSize) -> AnyView
 }
 
 private struct ComposerMenuKey: PreferenceKey {
@@ -677,18 +879,20 @@ struct ComposerMenuOverlay: ViewModifier {
                 ZStack(alignment: .topLeading) {
                     if let menu {
                         let frame = proxy[menu.anchor]
-                        let bottom = max(80, frame.minY - 8)
+                        let bottom = max(0, frame.minY - 8)
+                        let available = CGSize(width: frame.width, height: max(0, bottom - 4))
                         Color.clear.contentShape(Rectangle()).ignoresSafeArea()
                             .onTapGesture { menu.dismiss() }
                             .accessibilityHidden(true)
-                        menu.card(bottom - 4)
+                        menu.card(menu.kind, available)
+                            .id(menu.kind)
                             .transition(reduced ? AnyTransition.opacity : AnyTransition.scale(scale: 0.72, anchor: .bottomLeading).combined(with: .opacity))
-                            .frame(height: bottom, alignment: .bottom)
-                            .offset(x: frame.minX)
+                            .frame(width: frame.width, height: available.height, alignment: .bottomLeading)
+                            .offset(x: frame.minX, y: 4)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .animation(reduced ? .easeOut(duration: 0.14) : .snappy(duration: 0.24), value: menu != nil)
+                .animation(reduced ? .easeOut(duration: 0.14) : .snappy(duration: 0.24), value: menu?.kind)
             }
             .allowsHitTesting(menu != nil)
         }

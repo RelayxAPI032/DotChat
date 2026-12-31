@@ -3,17 +3,110 @@ import ImageIO
 import Security
 import UIKit
 import UniformTypeIdentifiers
+import os
+
+enum ImageAspect: String, CaseIterable, Codable, Sendable {
+    case auto, square = "1:1", landscape = "4:3", portrait = "3:4", wide = "16:9", tall = "9:16", custom
+
+    var title: String {
+        switch self {
+        case .auto: "自动"
+        case .custom: "自定义"
+        default: rawValue
+        }
+    }
+}
+
+enum ImageResolution: String, CaseIterable, Codable, Sendable {
+    case auto, one = "1K", two = "2K", four = "4K", eight = "8K"
+
+    var title: String { self == .auto ? "自动" : rawValue }
+    var menuTitle: String { self == .eight ? "8K · Nano 香蕉 3 预设" : title }
+}
+
+enum ImageEffort: String, CaseIterable, Codable, Sendable {
+    case auto, low, medium, high
+    var title: String { ModelOption.label(rawValue) }
+}
+
+struct ImageRatio: Codable, Sendable, Equatable {
+    let width: Int
+    let height: Int
+    private enum CodingKeys: String, CodingKey { case width, height }
+
+    init(width: Int, height: Int) {
+        let w = min(100, max(1, width))
+        let h = min(100, max(1, height))
+        self.width = min(w, h * 4)
+        self.height = min(h, w * 4)
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(width: values.decode(Int.self, forKey: .width), height: values.decode(Int.self, forKey: .height))
+    }
+
+    var title: String { "\(width):\(height)" }
+}
+
+// These are the only preferences shared by the composer and settings.
+// They can be picked before a provider has been configured.
+struct ImageOptions: Codable, Sendable, Equatable {
+    var size: ImageAspect = .auto
+    var customRatio = ImageRatio(width: 3, height: 2)
+    var resolution: ImageResolution = .auto
+    var thinkingEffort: ImageEffort = .auto
+
+    var sizeTitle: String { size == .custom ? customRatio.title : size.title }
+}
 
 // Keep the credential and its destination together. Changing providers cannot
 // silently reuse an old URL from an independently restored defaults domain.
 struct ImageGenConfig: Codable, Sendable, Equatable {
-    static let standardModels = ["gpt-image-1", "gpt-image-1.5", "dall-e-3", "gpt-image-1-mini"]
+    static let standardModels = ["gpt-image-1", "gpt-image-1.5", "dall-e-3", "gpt-image-1-mini", "nano-banana-3"]
     var baseURL = ""
     var apiKey = ""
     var model = "gpt-image-1"
-    var size = "auto"
-    var quality = "auto"
+    var options = ImageOptions()
     var fetchedModels: [String] = []
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case baseURL, apiKey, model, fetchedModels, size, customRatio, resolution, thinkingEffort, quality
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        baseURL = try values.decode(String.self, forKey: .baseURL)
+        apiKey = try values.decode(String.self, forKey: .apiKey)
+        model = try values.decodeIfPresent(String.self, forKey: .model) ?? "gpt-image-1"
+        fetchedModels = try values.decodeIfPresent([String].self, forKey: .fetchedModels) ?? []
+        options.resolution = (try? values.decode(ImageResolution.self, forKey: .resolution)) ?? .auto
+        options.thinkingEffort = (try? values.decode(ImageEffort.self, forKey: .thinkingEffort))
+            ?? (try? values.decode(ImageEffort.self, forKey: .quality)) ?? .auto
+        if let ratio = try? values.decode(ImageRatio.self, forKey: .customRatio) { options.customRatio = ratio }
+        let size = try values.decodeIfPresent(String.self, forKey: .size) ?? "auto"
+        switch size {
+        case "1024x1024": options.size = .square
+        case "1536x1024", "1024x1536":
+            options.size = .custom
+            options.customRatio = size == "1536x1024" ? ImageRatio(width: 3, height: 2) : ImageRatio(width: 2, height: 3)
+        default: options.size = ImageAspect(rawValue: size) ?? .auto
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(baseURL, forKey: .baseURL)
+        try values.encode(apiKey, forKey: .apiKey)
+        try values.encode(model, forKey: .model)
+        try values.encode(fetchedModels, forKey: .fetchedModels)
+        try values.encode(options.size, forKey: .size)
+        try values.encode(options.customRatio, forKey: .customRatio)
+        try values.encode(options.resolution, forKey: .resolution)
+        try values.encode(options.thinkingEffort, forKey: .thinkingEffort)
+    }
 
     var configured: Bool { !apiKey.isEmpty && (try? Self.normalized(baseURL)) != nil }
     var models: [String] {
@@ -94,13 +187,133 @@ struct ImageGenConfig: Codable, Sendable, Equatable {
     }
 }
 
-struct GeneratedImage: Sendable {
+private struct ImageFile: Sendable {
     let bytes: Data
     let ext: String
     var mime: String { ext == "png" ? "image/png" : "image/jpeg" }
 }
 
-private final class ImageRedirectPolicy: NSObject, URLSessionTaskDelegate {
+struct GeneratedImage: Sendable {
+    let bytes: Data
+    let ext: String
+    let preview: ImageCardPreview
+}
+
+final class ImageCardPreview: Sendable {
+    let display: UIImage
+    let original: UIImage
+    let cost: Int
+
+    init(display: CGImage, original: UIImage, encodedBytes: Int) {
+        self.display = UIImage(cgImage: display)
+        self.original = original
+        cost = display.bytesPerRow * display.height + encodedBytes
+    }
+}
+
+// One delegate for the pooled ephemeral session. Registration and cancellation
+// can race the serial delegate queue. Only the caller removing a transfer may
+// resume it, and never while the lock is held.
+private final class ImageTransferDelegate: NSObject, URLSessionDataDelegate {
+    struct Response: Sendable {
+        var status = 0
+        var bytes = Data()
+    }
+
+    private struct Transfer: Sendable {
+        let continuation: CheckedContinuation<Response, any Error>
+        let limit: Int
+        var response = Response()
+        var success: Bool { (200..<300).contains(response.status) }
+        var cap: Int { success ? limit : 64 * 1024 }
+
+        mutating func configure(status: Int, length: Int64) -> Int {
+            response.status = status
+            if length > 0, length <= Int64(cap) {
+                response.bytes.reserveCapacity(Int(length))
+            }
+            return cap
+        }
+
+        mutating func append(_ chunk: Data) -> Bool {
+            guard chunk.count <= cap - response.bytes.count else { return false }
+            response.bytes.append(chunk)
+            return true
+        }
+    }
+
+    private let transfers = OSAllocatedUnfairLock(initialState: [Int: Transfer]())
+
+    func read(_ task: URLSessionDataTask, limit: Int) async throws -> Response {
+        let id = task.taskIdentifier
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                transfers.withLock { $0[id] = Transfer(continuation: continuation, limit: limit) }
+                // The cancellation handler might have run before registration.
+                if Task.isCancelled { cancel(task) } else { task.resume() }
+            }
+        } onCancel: {
+            self.cancel(task)
+        }
+    }
+
+    private func cancel(_ task: URLSessionTask) {
+        finish(task, error: CancellationError(), cancel: true)
+    }
+
+    private func finish(_ task: URLSessionTask, error: (any Error)? = nil, cancel: Bool = false) {
+        let id = task.taskIdentifier
+        guard let transfer = transfers.withLock({ $0.removeValue(forKey: id) }) else { return }
+        if cancel { task.cancel() }
+        if let error { transfer.continuation.resume(throwing: error) }
+        else { transfer.continuation.resume(returning: transfer.response) }
+    }
+
+    private static func tooLarge(_ limit: Int) -> APIError {
+        APIError(limit == ImageGenService.downloadLimit ? "下载的图片超过 24 MiB。" : "图像服务返回的数据过大。")
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(dataTask, error: APIError("图像服务响应无效。"))
+            completionHandler(.cancel)
+            return
+        }
+        let id = dataTask.taskIdentifier
+        let status = http.statusCode
+        let length = http.expectedContentLength
+        let cap = transfers.withLock { pending in
+            pending[id]?.configure(status: status, length: length)
+        }
+        guard let cap else { completionHandler(.cancel); return }
+        if (200..<300).contains(status) && length > Int64(cap) {
+            finish(dataTask, error: Self.tooLarge(cap))
+            completionHandler(.cancel)
+        } else if ImageGenService.timeoutCodes.contains(status) {
+            // A proxy's HTML error page is irrelevant and may itself stall.
+            finish(dataTask)
+            completionHandler(.cancel)
+        } else {
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let id = dataTask.taskIdentifier
+        let exceeded = transfers.withLock { pending -> Transfer? in
+            guard pending[id]?.append(data) == false else { return nil }
+            return pending[id]
+        }
+        guard let exceeded else { return }
+        // Preserve the status code and bounded error body on a failed request.
+        finish(dataTask, error: exceeded.success ? Self.tooLarge(exceeded.limit) : nil, cancel: true)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        finish(task, error: error)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         // Follow secure CDN redirects only for the unauthenticated download.
@@ -111,16 +324,21 @@ private final class ImageRedirectPolicy: NSObject, URLSessionTaskDelegate {
 }
 
 enum ImageGenService {
+    // The paired server stores up to 12 MiB per result. A provider may return
+    // more, and JSON needs separate headroom for a base64 envelope.
     static let maxBytes = 12 * 1024 * 1024
+    fileprivate static let downloadLimit = 24 * 1024 * 1024
+    fileprivate static let timeoutCodes: Set<Int> = [408, 502, 504, 524]
+    private static let transfers = ImageTransferDelegate()
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 240
-        config.timeoutIntervalForResource = 360
-        return URLSession(configuration: config, delegate: ImageRedirectPolicy(), delegateQueue: nil)
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 420
+        return URLSession(configuration: config, delegate: transfers, delegateQueue: nil)
     }()
 
     private struct Catalog: Decodable {
@@ -143,6 +361,41 @@ enum ImageGenService {
         let quality: String?
     }
 
+    // Use only the explicit controls. The prompt is passed through unchanged.
+    static func resolveSize(_ options: ImageOptions) -> String? {
+        if options.size == .auto && options.resolution == .auto { return nil }
+        let square: Int
+        let wide: (Int, Int)
+        let classic: (Int, Int)
+        let longSide: Int
+        switch options.resolution {
+        case .auto, .one:
+            (square, wide, classic, longSide) = (1024, (1344, 768), (1280, 960), 1536)
+        case .two:
+            (square, wide, classic, longSide) = (2048, (2560, 1440), (2048, 1536), 2304)
+        case .four:
+            (square, wide, classic, longSide) = (4096, (3840, 2160), (3840, 2880), 3840)
+        case .eight:
+            (square, wide, classic, longSide) = (8192, (7680, 4320), (7680, 5760), 7680)
+        }
+        let dimensions: (Int, Int)
+        switch options.size {
+        case .auto, .square: dimensions = (square, square)
+        case .landscape: dimensions = classic
+        case .portrait: dimensions = (classic.1, classic.0)
+        case .wide: dimensions = wide
+        case .tall: dimensions = (wide.1, wide.0)
+        case .custom:
+            let ratio = options.customRatio
+            let longest = max(ratio.width, ratio.height)
+            let edge = ratio.width == ratio.height ? square : longSide
+            let units = edge / 64
+            func pixels(_ part: Int) -> Int { max(1, (units * part + longest / 2) / longest) * 64 }
+            dimensions = (pixels(ratio.width), pixels(ratio.height))
+        }
+        return "\(dimensions.0)x\(dimensions.1)"
+    }
+
     private static func request(_ config: ImageGenConfig, _ path: String) throws -> URLRequest {
         let base = try ImageGenConfig.normalized(config.baseURL)
         var req = URLRequest(url: base.appending(path: path))
@@ -158,10 +411,12 @@ enum ImageGenService {
         return Set(ids).sorted()
     }
 
-    @concurrent static func generate(config: ImageGenConfig, prompt: String, attachments: [Attachment]) async throws -> GeneratedImage {
+    @concurrent static func generate(config: ImageGenConfig, prompt: String, size: String?,
+                                     attachments: [Attachment]) async throws -> GeneratedImage {
         let config = try config.validated()
-        let body = Prompt(model: config.model, prompt: prompt, size: config.size == "auto" ? nil : config.size,
-                          quality: config.quality == "auto" ? nil : config.quality)
+        let effort = config.options.thinkingEffort
+        let body = Prompt(model: config.model, prompt: prompt, size: size,
+                          quality: effort == .auto ? nil : effort.rawValue)
         var req = try request(config, attachments.isEmpty ? "images/generations" : "images/edits")
         req.httpMethod = "POST"
         if attachments.isEmpty {
@@ -173,7 +428,8 @@ enum ImageGenService {
             req.httpBody = try multipart(body, files: attachments, boundary: boundary)
         }
         try Task.checkCancellation()
-        let data = try await fetch(req, key: config.apiKey, limit: 2 * maxBytes)
+        let data = try await fetch(req, key: config.apiKey, limit: 2 * downloadLimit)
+        try Task.checkCancellation()
         guard let entry = (try? JSONDecoder().decode(ResultBody.self, from: data))?.data.first else {
             throw APIError("接口没有返回图片，请确认模型支持图像生成。")
         }
@@ -185,10 +441,12 @@ enum ImageGenService {
         } else if let raw = entry.url, let url = URL(string: raw), url.user == nil, url.password == nil,
                   url.host != nil, url.scheme?.lowercased() == "https" || sameLocalOrigin(url, req.url) {
             // Never forward the API credential to a signed storage URL.
-            bytes = try await fetch(URLRequest(url: url), key: config.apiKey, limit: maxBytes)
+            bytes = try await fetch(URLRequest(url: url), key: config.apiKey, limit: downloadLimit)
         } else { throw APIError("接口没有返回可用的图片或安全下载地址。") }
         try Task.checkCancellation()
-        return try normalizedImage(bytes)
+        let file = try normalizedImage(bytes)
+        let preview = try await displayPreview(file.bytes)
+        return GeneratedImage(bytes: file.bytes, ext: file.ext, preview: preview)
     }
 
     private static func sameLocalOrigin(_ url: URL, _ origin: URL?) -> Bool {
@@ -210,7 +468,9 @@ enum ImageGenService {
         for (index, file) in files.enumerated() {
             try Task.checkCancellation()
             guard let base64 = file.data else { throw APIError("请从本机选择参考图片。") }
-            let image = try normalizedImage(decode(base64))
+            // Photos attached before enabling image mode also need a bounded
+            // edit upload. An already prepared JPEG passes through unchanged.
+            let image = try normalizedImage(decode(base64), forEdit: true)
             append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"image-\(index).\(image.ext)\"\r\n")
             append("Content-Type: \(image.mime)\r\n\r\n")
             data.append(image.bytes)
@@ -227,73 +487,128 @@ enum ImageGenService {
             else { throw APIError("图片编码不受支持。") }
             value = raw[raw.index(after: comma)...]
         } else { value = raw[...] }
-        guard let bytes = Data(base64Encoded: String(value), options: .ignoreUnknownCharacters) else { throw APIError("图片数据无效。") }
+        let encoded = value.startIndex == raw.startIndex ? raw : String(value)
+        guard let bytes = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters) else { throw APIError("图片数据无效。") }
+        guard bytes.count <= downloadLimit else { throw APIError("图片超过 24 MiB，请选择较小尺寸。") }
         return bytes
     }
 
     @concurrent static func reference(_ bytes: Data) async throws -> Attachment {
-        let image = try normalizedImage(bytes)
-        return Attachment(name: "参考图-\(UUID().uuidString.prefix(8)).\(image.ext)", data: image.bytes.base64EncodedString())
+        let jpeg = try await referenceJPEG(bytes)
+        try Task.checkCancellation()
+        return Attachment(name: "参考图-\(UUID().uuidString.prefix(8)).jpg", data: jpeg.base64EncodedString())
+    }
+
+    @concurrent static func referenceJPEG(_ bytes: Data) async throws -> Data {
+        try autoreleasepool {
+            try normalizedImage(bytes, forEdit: true).bytes
+        }
     }
 
     @concurrent static func encodeImage(_ bytes: Data) async -> String {
         bytes.base64EncodedString()
     }
 
-    private static func normalizedImage(_ bytes: Data) throws -> GeneratedImage {
-        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil), CGImageSourceGetCount(source) > 0,
+    // Limit decoded pixels before rendering. Keep the original encoded image
+    // separate for sharing, editing, saving to Photos and synchronization.
+    @concurrent static func displayPreview(_ bytes: Data) async throws -> ImageCardPreview {
+        try makePreview(bytes, maxDimension: 1440)
+    }
+
+    static func makePreview(_ bytes: Data, maxDimension: Int) throws -> ImageCardPreview {
+        let image = try downsample(bytes, maxDimension: maxDimension)
+        guard let original = UIImage(data: bytes) else { throw APIError("无法读取图片，请检查图片格式。") }
+        return ImageCardPreview(display: image, original: original, encodedBytes: bytes.count)
+    }
+
+    static func downsample(_ bytes: Data, maxDimension: Int) throws -> CGImage {
+        try Task.checkCancellation()
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+        ]
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, sourceOptions),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { throw APIError("无法读取图片，请检查图片格式。") }
+        try Task.checkCancellation()
+        return image
+    }
+
+    private static func normalizedImage(_ bytes: Data, forEdit: Bool = false) throws -> ImageFile {
+        try Task.checkCancellation()
+        guard bytes.count <= downloadLimit else { throw APIError("图片超过 24 MiB，请选择较小尺寸。") }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, sourceOptions), CGImageSourceGetCount(source) > 0,
               let uti = CGImageSourceGetType(source), let type = UTType(uti as String), type.conforms(to: .image),
-              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
               let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0 else { throw APIError("无法读取图片，请检查图片格式。") }
-        if bytes.count <= maxBytes && max(width, height) <= 6144 && width * height <= 24_000_000 {
-            if type == .png { return GeneratedImage(bytes: bytes, ext: "png") }
-            if type == .jpeg { return GeneratedImage(bytes: bytes, ext: "jpg") }
+        let edge = max(width, height)
+        if forEdit {
+            if type == .jpeg, edge <= 2048, bytes.count <= maxBytes { return ImageFile(bytes: bytes, ext: "jpg") }
+            guard let file = try jpeg(source, maxDimension: min(2048, edge), qualities: [0.88]) else {
+                throw APIError("参考图压缩后仍超过 12 MiB，请选择较小尺寸。")
+            }
+            return file
         }
+        // Generated results retain their original resolution and format.
+        if bytes.count <= maxBytes && edge <= 8192 {
+            if type == .png { return ImageFile(bytes: bytes, ext: "png") }
+            if type == .jpeg { return ImageFile(bytes: bytes, ext: "jpg") }
+        }
+        let target = min(8192, edge)
+        if let file = try jpeg(source, maxDimension: target) { return file }
+        if target > 4096, let file = try jpeg(source, maxDimension: 4096) { return file }
+        throw APIError("压缩后图片仍超过 12 MiB，请选择较小尺寸。")
+    }
+
+    private static func jpeg(_ source: CGImageSource, maxDimension: Int,
+                             qualities: [CGFloat] = [0.92, 0.84, 0.72]) throws -> ImageFile? {
+        try Task.checkCancellation()
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(4096, max(width, height))
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw APIError("无法转换图片格式。") }
         let image = UIImage(cgImage: cg)
-        if let png = image.pngData(), png.count <= maxBytes { return GeneratedImage(bytes: png, ext: "png") }
-        for quality: CGFloat in [0.94, 0.82, 0.65] {
-            if let jpg = image.jpegData(compressionQuality: quality), jpg.count <= maxBytes {
-                return GeneratedImage(bytes: jpg, ext: "jpg")
+        for quality in qualities {
+            try Task.checkCancellation()
+            if let jpg = autoreleasepool(invoking: { image.jpegData(compressionQuality: quality) }), jpg.count <= maxBytes {
+                return ImageFile(bytes: jpg, ext: "jpg")
             }
         }
-        throw APIError("图片超过 12 MiB，请选择较小尺寸。")
+        return nil
     }
 
     private static func fetch(_ req: URLRequest, key: String, limit: Int) async throws -> Data {
         do {
-            let (stream, response) = try await session.bytes(for: req)
-            guard let http = response as? HTTPURLResponse else { throw APIError("图像服务响应无效。") }
-            let success = (200..<300).contains(http.statusCode)
-            let cap = success ? limit : 64 * 1024
-            let tooLarge = APIError(limit == maxBytes ? "下载的图片超过 12 MiB。" : "图像服务返回的数据过大。")
-            if success && http.expectedContentLength > Int64(cap) { stream.task.cancel(); throw tooLarge }
-            var data = Data()
-            data.reserveCapacity(min(cap, max(0, Int(http.expectedContentLength))))
-            for try await byte in stream {
-                if data.count == cap {
-                    stream.task.cancel()
-                    if success { throw tooLarge }
-                    break
-                }
-                data.append(byte)
-            }
             try Task.checkCancellation()
-            if !success { throw failure(data, code: http.statusCode, key: key) }
-            return data
+            var request = req
+            request.timeoutInterval = 300
+            let response = try await transfers.read(session.dataTask(with: request), limit: limit)
+            try Task.checkCancellation()
+            guard response.status > 0 else { throw APIError("图像服务响应无效。") }
+            guard (200..<300).contains(response.status) else {
+                throw failure(response.bytes, code: response.status, key: key)
+            }
+            return response.bytes
         } catch let error as APIError { throw error }
         catch {
             try Task.checkCancellation()
+            if (error as? URLError)?.code == .timedOut {
+                throw APIError("图像服务请求超时，可降低画质或思考强度后重试。")
+            }
             throw APIError("无法连接图像服务，请检查网络和 API 地址后重试。")
         }
     }
 
     private static func failure(_ data: Data, code: Int, key: String) -> APIError {
+        if timeoutCodes.contains(code) {
+            return APIError("上游接口超时（\(code)），可降低画质或思考强度后重试。", statusCode: code)
+        }
         if code == 401 || code == 403 { return APIError("图像服务拒绝访问，请检查密钥和模型权限。") }
         let detail = (try? JSONDecoder().decode(Failure.self, from: data))?.error.message ?? ""
         let safe = detail.replacingOccurrences(of: key, with: "•••")

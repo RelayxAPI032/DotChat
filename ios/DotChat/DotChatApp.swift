@@ -131,8 +131,10 @@ import UIKit
                 fresh.current.id = old.current.id
             }
             fresh.imageMode = old.imageMode
+            fresh.deepThinking = old.deepThinking
+            fresh.webSearchMode = old.webSearchMode
             fresh.draft = old.draft
-            fresh.attachments = old.attachments
+            fresh.draftAttachments = old.draftAttachments
         }
         old.disconnect()
         if !restoringDevice {
@@ -183,7 +185,7 @@ private struct Home: View {
     private struct SendIntent {
         let chatID: String
         let text: String
-        let attachments: [Attachment]
+        let attachmentIDs: [UUID]
     }
     @State private var deferredSend: SendIntent?
     @State private var revoking = false
@@ -208,14 +210,15 @@ private struct Home: View {
 
     private func requestPairing() {
         if restoring {
-            deferredSend = SendIntent(chatID:store.current.id, text:store.draft, attachments:store.attachments)
+            deferredSend = SendIntent(chatID: store.current.id, text: store.draft,
+                                      attachmentIDs: store.draftAttachments.map(\.id))
         } else { show(.pair) }
     }
 
     private func finishRestoration() {
         defer { deferredPanel = nil; deferredSend = nil }
         if let send = deferredSend, !store.imageMode, send.chatID == store.current.id,
-           send.text == store.draft, send.attachments == store.attachments {
+           send.text == store.draft, send.attachmentIDs == store.draftAttachments.map(\.id) {
             if unpaired { show(.pair) }
             else { editing = false; store.send() }
         } else if let deferredPanel {
@@ -362,7 +365,8 @@ private struct Home: View {
                         .opacity(tab == .account ? 0 : 1)
                         .allowsHitTesting(tab != .account)
                         .accessibilityHidden(tab == .account)
-                    SettingsView(store: store, revoking: $revoking, onPair: { show(.pair) }, resetDevice: resetDevice)
+                    SettingsView(store: store, active: tab == .account, revoking: $revoking,
+                                 onPair: { show(.pair) }, resetDevice: resetDevice)
                         .opacity(tab == .account ? 1 : 0)
                         .allowsHitTesting(tab == .account)
                         .accessibilityHidden(tab != .account)
@@ -503,13 +507,14 @@ private struct Home: View {
                         // Reserve space only on an empty page. Fading while typing never moves the composer.
                         if (assistant || store.current.updated == 0) && store.messages.isEmpty &&
                             !store.current.busy && (verticalSize != .compact || !editing) {
+                            let visible = showSuggestions
                             suggestions(assistant)
-                                .opacity(showSuggestions ? 1 : 0)
-                                .allowsHitTesting(showSuggestions)
-                                .accessibilityHidden(!showSuggestions)
-                                .frame(maxHeight:showSuggestions ? nil : 0,alignment:.bottom)
+                                .opacity(visible ? 1 : 0)
+                                .allowsHitTesting(visible)
+                                .accessibilityHidden(!visible)
+                                .frame(maxHeight:visible ? nil : 0,alignment:.bottom)
                                 .clipped()
-                                .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:showSuggestions)
+                                .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:visible)
                         }
                         Composer(store:store, active:tab != .account && !open, showFiles:{show(.files)},showProjects:{show(.projects)},
                                  showSettings: { show(.settings); store.requestedImageSettings += 1 },
@@ -528,7 +533,8 @@ private struct Home: View {
     }
 
     private var showSuggestions: Bool {
-        !store.imageMode && store.draft.isEmpty && store.attachments.isEmpty
+        !store.imageMode && !store.webSearchMode && !store.deepThinking &&
+            store.draftAttachments.isEmpty && store.draftStatus.isEmpty
     }
 
     private var hasConversation: Bool {
@@ -675,7 +681,7 @@ private struct Home: View {
             var c = store.current
             c.projectId = id
             c.mode = "read-only"
-            store.attachments.removeAll { $0.path != nil }
+            store.draftAttachments.removeAll { $0.file.path != nil }
             store.edit(c)
         } else { store.newChat(projectId:id) }
         panel = nil

@@ -1,6 +1,6 @@
 import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,mkdir,realpath,readFile,writeFile,access,truncate} from 'node:fs/promises';
+import {mkdtemp,rm,mkdir,realpath,readFile,writeFile,access,truncate,link,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -385,6 +385,132 @@ test('image metadata and private uploads are scoped to chat, message and index',
 
 const image={name:'生成.png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='};
 
+test('first Codex turn sees uploaded and project references, generated image and then current images',async t=>{
+ const {post,send,turns,project,runs,finish}=await setup(t);
+ const {id,projectId}=send;
+ const requestId=randomUUID(),assistantId=randomUUID();
+ const attachments=[{name:'note.txt',data:'YQ=='},{...image,name:'参考.png'},{name:'天空.png',path:'sky.png'}];
+ await writeFile(join(project,'sky.png'),Buffer.from(image.data,'base64'));
+ const payload={id,projectId,requestId,assistantId,prompt:'按参考图画一片云',attachments,image};
+ assert.equal((await post('/image-message',payload)).statusCode,200);
+ assert.equal(runs.length,0);
+ const text='比较刚生成的图片和这张新图';
+ assert.equal((await post('/send',{...send,text,attachments:[{...image,name:'新图.png'}]})).statusCode,200);
+ const root=join(turns.dir,'uploads',id);
+ const input=runs[0];
+ assert.equal(input.threadId,undefined);
+ assert.deepEqual(input.images,[
+   join(root,requestId,'1','参考.png'),join(project,'sky.png'),
+   join(root,assistantId,'0',image.name),join(root,send.requestId,'0','新图.png')
+ ]);
+ assert.match(input.prompt,/按参考图画一片云.*参考图：第 1 张（参考\.png）、第 2 张（天空\.png）/);
+ assert.match(input.prompt,/"role":"assistant".*生成图：第 3 张（生成\.png）/);
+ assert.match(input.prompt,/当前消息新附图片：第 4 张/);
+ assert.ok(input.prompt.endsWith('当前用户的新请求：\n'+text));
+ assert.doesNotMatch(input.prompt,/note\.txt/);
+ finish();await turns.active.get(id)!.completion;
+});
+
+test('resumed thread receives consecutive image turns once and stops at the previous Codex reply',async t=>{
+ const {post,send,turns,runs,finish}=await setup(t);
+ const {id,projectId}=send;
+ assert.equal((await post('/send',{...send,attachments:[image]})).statusCode,200);
+ finish();await turns.active.get(id)!.completion;
+ const thread=turns.db.thread(id);
+ assert.ok(thread);
+ const paths:string[]=[];
+ for(const prompt of ['画一朵云','再画一轮月亮'+'。'.repeat(50000)]){
+   const payload={id,projectId,requestId:randomUUID(),prompt,image};
+   const response=await post('/image-message',payload);
+   assert.equal(response.statusCode,200);
+   paths.push(join(turns.dir,'uploads',id,response.json().assistantId,'0',image.name));
+ }
+ const followUp={...send,requestId:randomUUID(),text:'你能看到上面两张图片吗？'};
+ assert.equal((await post('/send',followUp)).statusCode,200);
+ assert.equal(runs[1].threadId,thread);
+ assert.deepEqual(runs[1].images,paths);
+ assert.match(runs[1].prompt,/画一朵云.*生成图：第 1 张.*再画一轮月亮.*生成图：第 2 张/);
+ assert.ok(runs[1].prompt.length<49000);
+ assert.doesNotMatch(runs[1].prompt,/示例|第一段完成/);
+ assert.ok(runs[1].prompt.endsWith('当前用户的新请求：\n'+followUp.text));
+ finish();await turns.active.get(id)!.completion;
+ assert.equal((await post('/send',{...send,requestId:randomUUID(),text:'继续'})).statusCode,200);
+ assert.equal(runs[2].threadId,thread);
+ assert.deepEqual(runs[2].images,[]);
+ assert.equal(runs[2].prompt,'继续');
+ finish();await turns.active.get(id)!.completion;
+});
+
+test('Dot without a thread sees only trailing image turns, excluding earlier local commands',async t=>{
+ const {post,turns,runs,finish}=await setup(t);
+ const id='dots',requestId=randomUUID(),assistantId=randomUUID();
+ assert.equal((await post('/send',{id,requestId:randomUUID(),text:'以后叫你小云'})).statusCode,200);
+ const payload={id,requestId,assistantId,prompt:'画一片海',attachments:[{...image,name:'海岸.png'}],image};
+ assert.equal((await post('/image-message',payload)).statusCode,200);
+ assert.equal((await post('/send',{id,requestId:randomUUID(),text:'图里有什么？'})).statusCode,200);
+ const root=join(turns.dir,'uploads',id);
+ assert.equal(runs[0].threadId,undefined);
+ assert.deepEqual(runs[0].images,[join(root,requestId,'0','海岸.png'),join(root,assistantId,'0',image.name)]);
+ assert.match(runs[0].prompt,/画一片海.*参考图：第 1 张.*生成图：第 2 张/);
+ assert.doesNotMatch(runs[0].prompt,/以后叫你小云/);
+ finish();await turns.active.get(id)!.completion;
+});
+
+test('history keeps the latest six valid images, skipping missing and oversized uploads',async t=>{
+ const {post,send,turns,runs,finish}=await setup(t);
+ const {id,projectId}=send;
+ const requestId=randomUUID(),assistantId=randomUUID();
+ const attachments=Array.from({length:8},(_,i)=>({...image,name:i+'.png'}));
+ const payload={id,projectId,requestId,assistantId,prompt:'合成一张图片',attachments,image};
+ assert.equal((await post('/image-message',payload)).statusCode,200);
+ const root=join(turns.dir,'uploads',id);
+ const path=(i:number)=>join(root,requestId,String(i),attachments[i].name);
+ await rm(path(6));
+ await truncate(path(5),12*1024*1024+1);
+ assert.equal((await post('/send',{...send,attachments:[image]})).statusCode,200);
+ assert.deepEqual(runs[0].images,[
+   ...[1,2,3,4,7].map(path),join(root,assistantId,'0',image.name),join(root,send.requestId,'0',image.name)
+ ]);
+ assert.match(runs[0].prompt,/第 1 张（1\.png）.*第 5 张（7\.png）.*生成图：第 6 张/);
+ assert.match(runs[0].prompt,/当前消息新附图片：第 7 张/);
+ assert.doesNotMatch(runs[0].prompt,/[056]\.png/);
+ finish();await turns.active.get(id)!.completion;
+});
+
+test('unsafe history links, filenames and mismatched project references are never attached',async t=>{
+ const {post,send,turns,project,runs,finish}=await setup(t);
+ const {id,projectId}=send;
+ const requestId=randomUUID(),assistantId=randomUUID();
+ const attachments=[image,image,{name:'sky.png',path:'sky.png'}];
+ await writeFile(join(project,'sky.png'),'sky');
+ const payload={id,projectId,requestId,assistantId,prompt:'画一片天空',attachments,image};
+ assert.equal((await post('/image-message',payload)).statusCode,200);
+ const root=join(turns.dir,'uploads',id);
+ await link(join(root,requestId,'0',image.name),join(project,'link.png'));
+ const user=turns.db.getMessage(id,requestId)!;
+ user.media![1].name='../1/'+image.name;
+ user.media![2].projectId='other';
+ turns.db.put(id,user);
+ const folder=join(root,assistantId,'0');
+ await rm(folder,{recursive:true});
+ await writeFile(join(project,image.name),'outside uploads');
+ await symlink(project,folder,process.platform==='win32'?'junction':'dir');
+ assert.equal((await post('/send',send)).statusCode,200);
+ assert.deepEqual(runs[0].images,[]);
+ assert.match(runs[0].prompt,/画一片天空.*生成图未附上/);
+ finish();await turns.active.get(id)!.completion;
+});
+
+test('switching projects does not carry prior image turns into a new Codex workspace',async t=>{
+ const {post,send,turns,runs,finish}=await setup(t);
+ const {id}=send;
+ assert.equal((await post('/image-message',{id,requestId:randomUUID(),prompt:'画一片海',image})).statusCode,200);
+ assert.equal((await post('/send',send)).statusCode,200);
+ assert.deepEqual(runs[0].images,[]);
+ assert.equal(runs[0].prompt,send.text);
+ finish();await turns.active.get(id)!.completion;
+});
+
 test('image messages persist and broadcast one completed pair with private uploads and no Codex call',async t=>{
  const {app,headers,post,get,send,runs,turns,project}=await setup(t);
  const {id,requestId}=send;
@@ -465,6 +591,8 @@ test('concurrent image deliveries keep Dot’s name and thread and replay while 
  assert.equal(runs.length,0);
  assert.equal((await post('/send',{id,requestId:randomUUID(),text:'继续'})).statusCode,200);
  const active=turns.active.get(id)!;
+ assert.equal(runs[0].threadId,thread);
+ assert.deepEqual(runs[0].images,[join(turns.dir,'uploads',id,rows[1].id,'0',image.name)]);
  assert.equal((await post('/image-message',{...payload,requestId:randomUUID()})).statusCode,409);
  assert.deepEqual((await post('/image-message',payload)).json(),first.json());
  finish();await active.completion;
