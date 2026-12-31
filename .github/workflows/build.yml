@@ -121,6 +121,11 @@ jobs:
             sleep 3
             xcrun simctl io "$device" screenshot "build/Screenshots/chat-$mode.png"
           done
+          for screen in Sidebar Pair; do
+            xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+            sleep 4
+            xcrun simctl io "$device" screenshot "build/Screenshots/$screen.png"
+          done
       - name: Upload light and dark screenshots
         if: inputs.screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -129,6 +134,17 @@ jobs:
           path: ios/build/Screenshots/*.png
           if-no-files-found: error
           retention-days: 7
+      - name: Set up Node for Simulator integration
+        if: inputs.screenshots
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - name: Test pairing and session recovery over HTTPS and WSS
+        if: inputs.screenshots
+        working-directory: ios
+        run: |
+          device=$(xcrun simctl list devices booted -j | python3 -c 'import sys,json; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["state"] == "Booted" and d["name"].startswith("iPhone")))')
+          bash smoke.sh "$device" io.dotchat.mobile
 
   publish:
     name: Publish versioned IPA

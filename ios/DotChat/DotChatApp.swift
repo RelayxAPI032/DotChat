@@ -20,6 +20,12 @@ import SwiftUI
             .id(ObjectIdentifier(store))
             .preferredColorScheme(appearance == "auto" ? nil : (appearance == "light" ? .light : .dark))
             .onAppear {
+                #if DEBUG && targetEnvironment(simulator)
+                if CommandLine.arguments.contains("-smoke") {
+                    Task { await SimulatorChecks.run() }
+                    return
+                }
+                #endif
                 #if DEBUG
                 if CommandLine.arguments.contains("-previewChat") {
                     store.current.title = "项目检查"
@@ -105,6 +111,20 @@ private struct Home: View {
             case .settings, .projects: options(target)
             }
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear {
+            if CommandLine.arguments.contains("-previewSidebar") {
+                store.chats = [
+                    Chat(id:"dots",title:"Dots"),
+                    Chat(id:"sample-1",title:"项目改动与测试",pinned:true),
+                    Chat(id:"sample-2",title:"整理周末旅行清单"),
+                    Chat(id:"sample-3",title:"部署说明检查",status:"running")
+                ]
+                open = true
+            }
+            if CommandLine.arguments.contains("-previewPair") { panel = .pair }
+        }
+        #endif
         .alert("提示", isPresented:Binding(get:{store.error != nil},set:{if !$0 { store.error = nil }})) {
             Button("好",role:.cancel) {}
         } message: { Text(store.error ?? "") }

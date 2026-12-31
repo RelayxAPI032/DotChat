@@ -11,6 +11,7 @@ export type EngineEvent =
 export interface CodexEngine {
  run(input:RunInput, emit:(event:EngineEvent)=>void):Promise<void>;
  interrupt(id:string):Promise<void>;
+ steer(id:string,text:string):Promise<void>;
  approve(id:string, approvalId:string, allow:boolean):Promise<void>;
  models():Promise<{id:string;efforts:string[]}[]>;
  history():Promise<{id:string;title:string;cwd:string}[]>;

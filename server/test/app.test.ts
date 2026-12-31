@@ -29,7 +29,7 @@ async function setup(t:TestContext){
      emit({type:'delta',text:'完成'});
      emit({type:'diff',text:'+ one'});
    },
-   async interrupt(){cancel()},async approve(){end()},close(){cancel()},
+   async interrupt(){cancel()},async approve(){end()},async steer(){},close(){cancel()},
    async models(){return []},
    async history(){return [{id:'allowed',title:'导入',cwd:project},{id:'hidden',title:'隐藏',cwd:root}]},
    async read(id){assert.equal(id,'allowed');return [{role:'user',text:'导入测试'}]}
@@ -71,6 +71,10 @@ test('authenticated streaming, disconnect, idempotence, resume and stop',async t
  assert.equal((await post('/send',send)).statusCode,200);
  await delay(20);
  assert.ok(frames.includes('delta'));
+ const last=(await get('/messages?id='+send.id)).json().messages.at(-1);
+ assert.equal((await post('/steer',{id:send.id,messageId:randomUUID(),text:'stale'})).statusCode,409);
+ assert.equal((await post('/steer',{id:send.id,messageId:last.id,text:'补充说明'})).statusCode,200);
+ assert.match((await get('/messages?id='+send.id)).json().messages.at(-1).tools[0],/补充说明/);
  socket.terminate();
  assert.equal((await post('/send',send)).statusCode,200);
  assert.equal((await post('/send',{...send,id:randomUUID(),requestId:randomUUID()})).statusCode,409);

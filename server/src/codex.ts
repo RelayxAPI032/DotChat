@@ -224,6 +224,14 @@ class Run {
     }
   }
 
+  async steer(text: string): Promise<void> {
+    if (!this.turn || this.stopped) throw Error('当前任务暂时不能追加指令')
+    await this.rpc.call('turn/steer', {
+      threadId: this.thread, expectedTurnId: this.turn,
+      input: [{ type: 'text', text, text_elements: [] }],
+    })
+  }
+
   async interrupt(): Promise<void> {
     if (this.stopped) return
     this.stopped = true
@@ -376,6 +384,12 @@ export class Codex implements CodexEngine {
 
   async interrupt(id: string): Promise<void> {
     await this.runs.get(id)?.interrupt()
+  }
+
+  async steer(id: string, text: string): Promise<void> {
+    const active = this.runs.get(id)
+    if (!active) throw Error('任务已结束')
+    await active.steer(text)
   }
 
   async approve(id: string, approvalId: string, allow: boolean): Promise<void> {

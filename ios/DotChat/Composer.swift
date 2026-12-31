@@ -23,7 +23,7 @@ struct Composer: View {
 
     private var available: Int { AttachmentImport.maxCount - store.attachments.count }
     private var canSend: Bool {
-        pending == nil && (store.online || (store.api.token.isEmpty && requestPairing != nil))
+        pending == nil && (store.readyForInput || (store.api.token.isEmpty && requestPairing != nil))
             && (!store.attachments.isEmpty || store.draft.contains { !$0.isWhitespace })
     }
 
@@ -43,6 +43,12 @@ struct Composer: View {
                             .padding(.vertical, 10)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .padding(.leading, 15)
+                        if store.current.status == "running" && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty {
+                            Button("追加指令",systemImage:"arrow.turn.down.right") { store.steer() }
+                                .labelStyle(.iconOnly).buttonStyle(.plain)
+                                .frame(minWidth:44,minHeight:44)
+                                .disabled(!store.online || store.steering || pending != nil)
+                        }
                         action
                     }
                 }

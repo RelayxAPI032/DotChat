@@ -77,7 +77,8 @@ private actor LocalHistory {
     @ObservationIgnored private var cached = false
     @ObservationIgnored private let cache: LocalHistory
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var loading = false
+    private var loading = false
+    var readyForInput: Bool { online && !loading && !current.busy }
     @ObservationIgnored private var floor = -1
     @ObservationIgnored private var stateFloor = -1
     @ObservationIgnored private var older: Task<Void, Never>?
@@ -393,6 +394,20 @@ private actor LocalHistory {
                     drafts[c.id] = Composition(text: body.text, attachments: body.attachments, projectId: body.projectId)
                 }
             }
+        }
+    }
+    var steering = false
+    func steer() {
+        guard !steering, online, current.status == "running", let message = messages.last,
+              message.role == "assistant", !draft.isEmpty, attachments.isEmpty else { return }
+        let id = current.id, text = draft
+        steering = true
+        Task {
+            defer { steering = false }
+            do {
+                let _: Ack = try await api.post("/steer",["id":id,"messageId":message.id,"text":text])
+                if current.id == id && draft == text { draft = "" }
+            } catch { self.error = error.localizedDescription }
         }
     }
     func stop() { command("/stop",["id":current.id]) }

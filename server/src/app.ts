@@ -68,6 +68,16 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     return {...db.page(id,before),seq};
   });
   app.post('/send',async req=>{await turns.submit(req.body);return ok});
+  app.post('/steer',async req=>{
+    const {id,text,messageId}=z.object({id:idSchema,text:z.string().trim().min(1).max(4000),messageId:z.uuid()}).parse(req.body);
+    const active=turns.active.get(id);
+    if(!active||active.m.id!==messageId||active.c.status!=='running')fail(409,'任务已变化，请检查当前进度');
+    try{await engine.steer(active.runId,text)}
+    catch{fail(409,'暂时无法追加指令，请检查任务进度和 Codex 版本')}
+    active.m.tools=[...active.m.tools.slice(-39),'已追加指令\n'+text];
+    if(db.get(id))turns.snapshot(active);
+    return ok;
+  });
   app.post('/stop',async req=>{
     const {id}=z.object({id:idSchema}).parse(req.body);
     const run=turns.active.get(id);

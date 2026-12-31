@@ -90,6 +90,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line=
     if(prompt==='unknown') return event('other/request',{},'question')
     return complete()
   }
+  if(method==='turn/steer'){
+    assert.equal(p.threadId,threadId)
+    assert.equal(p.expectedTurnId,turnId)
+    assert.equal(p.input[0].text,'补充')
+    return reply({turnId})
+  }
   if(method==='turn/interrupt'){
     assert.deepEqual(p,{threadId,turnId})
     reply({})
@@ -179,6 +185,7 @@ test('Codex: interrupts running task and rejects duplicate execution', {timeout:
   const run = codex.run(input('wait'), e => { if (e.type === 'delta') ready.resolve() })
   run.catch(ready.reject)
   await ready.promise
+  await codex.steer('wait','补充')
   await assert.rejects(codex.run(input('wait'), () => {}))
   const aborted = assert.rejects(run, {name:'AbortError'})
   await codex.interrupt('wait')
