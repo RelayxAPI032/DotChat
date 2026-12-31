@@ -3,9 +3,10 @@ import UIKit
 
 struct Transcript: View {
     let store: Store
+    @Binding var systemInteraction: Bool
     @State private var speech = ReadAloud()
     var body: some View {
-        MessageHistory(store:store)
+        MessageHistory(store: store, systemInteraction: $systemInteraction)
             .id(store.current.id)
             .environment(speech)
             .onChange(of:store.current.id) { speech.stop() }
@@ -16,6 +17,8 @@ struct Transcript: View {
 private struct MessageHistory: View {
     let store: Store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var systemInteraction: Bool
+    @State private var gallery: PhotoSelection?
     @State private var position = ScrollPosition(idType: String.self)
     @State private var browsingHistory = false
     @State private var nearBottom = true
@@ -32,7 +35,10 @@ private struct MessageHistory: View {
                     }.font(.subheadline).frame(maxWidth:.infinity,minHeight:44)
                 }
                 ForEach(store.messages) { message in
-                    TranscriptRow(store:store,message:message,isLast:message.id == store.messages.last?.id)
+                    TranscriptRow(store: store, message: message, isLast: message.id == store.messages.last?.id) { selection in
+                        gallery = selection
+                        systemInteraction = true
+                    }
                         .frame(maxWidth:.infinity,alignment:.topLeading)
                         .padding(.horizontal,17)
                         .id(message.id)
@@ -49,7 +55,11 @@ private struct MessageHistory: View {
             .scrollTargetLayout()
             .frame(maxWidth:.infinity,alignment:.topLeading)
         }
-        .contentMargins(.top,14,for:.scrollContent)
+        .fullScreenCover(item: $gallery, onDismiss: { systemInteraction = false }) { selection in
+            ImageLightbox(store: store, selection: selection)
+        }
+        .contentMargins(.top, store.current.id == "dots" ? 96 : 14, for: .scrollContent)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .contentMargins(.bottom,12,for:.scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize,axes:.vertical)
@@ -160,6 +170,7 @@ private struct TranscriptRow: View {
     let store: Store
     let message: Message
     let isLast: Bool
+    let onOpenPhoto: (PhotoSelection) -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
@@ -197,8 +208,31 @@ private struct TranscriptRow: View {
     }
 
     private var outgoing: some View {
+        let photos = PhotoSource.sent(message, chat: store.current.id)
+        let indices = Set(photos.map { $0.media.index })
+        let other = message.files.indices.filter { !indices.contains($0) }
+        return VStack(alignment: .trailing, spacing: 6) {
+            if photos.count == 1, let source = photos.first {
+                thumbnail(source, photos, size: 220)
+            } else if !photos.isEmpty {
+                LazyVGrid(columns: [GridItem(.fixed(108), spacing: 5), GridItem(.fixed(108))], spacing: 5) {
+                    ForEach(photos) { source in thumbnail(source, photos, size: 108) }
+                }.frame(width: 221)
+            }
+            if !message.text.isEmpty || !other.isEmpty { outgoingText(other) }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func thumbnail(_ source: PhotoSource, _ photos: [PhotoSource], size: CGFloat) -> some View {
+        PhotoThumbnail(store: store, source: source, size: size) {
+            onOpenPhoto(PhotoSelection(photos: photos, id: source.id))
+        }
+    }
+
+    private func outgoingText(_ indices: [Int]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(message.files.indices, id: \.self) { index in
+            ForEach(indices, id: \.self) { index in
                 Label {
                     Text(verbatim: message.files[index])
                 } icon: {
@@ -245,7 +279,6 @@ private struct TranscriptRow: View {
             if !visibleText.isEmpty {
                 if dot {
                     DotBubbles(text:visibleText, streaming:streaming)
-                        .padding(.trailing,typeSize.isAccessibilitySize ? 0 : 44)
                         .contextMenu {
                             Button("复制",systemImage:"doc.on.doc") { UIPasteboard.general.string = visibleText }
                             ShareLink(item:visibleText)
@@ -297,16 +330,7 @@ private struct DotBubbles: View {
     let text:String
     let streaming:Bool
     var body: some View {
-        let pieces = text.components(separatedBy:"\n\n").filter { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
-        let groups = text.contains("```") || pieces.count < 2 ? [text] : [pieces[0],pieces.dropFirst().joined(separator:"\n\n")]
-        VStack(alignment:.leading,spacing:4) {
-            ForEach(groups.indices,id:\.self) { index in
-                RichText(text:groups[index],streaming:streaming && index == groups.count - 1,fillWidth:false)
-                    .fixedSize(horizontal:false,vertical:true)
-                    .padding(.horizontal,14).padding(.vertical,10)
-                    .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:21,style:.continuous))
-            }
-        }
+        RichText(text: text, streaming: streaming, fillWidth: false, dotCards: true)
     }
 }
 

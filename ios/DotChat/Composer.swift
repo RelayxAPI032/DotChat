@@ -24,17 +24,19 @@ struct Composer: View {
     @State private var openingSettings = false
     @State private var cameraDenied = false
     @State private var pending: AttachmentImport?
+    @State private var gallery: PhotoSelection?
+    @State private var draftIdentity = DraftIdentity()
     @State private var dictation = Dictation()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     private var interactingWithSystem: Bool {
-        pickingPhotos || pickingFiles || takingPhoto || requestingCamera || openingSettings ||
+        gallery != nil || pickingPhotos || pickingFiles || takingPhoto || requestingCamera || openingSettings ||
         dictation.phase == .permission || pending != nil
     }
 
     private var showingVoice: Bool {
-        dictation.phase != .idle || (!store.presentingReply && store.draft.isEmpty && store.attachments.isEmpty)
+        dictation.phase != .idle || (store.deliveryFailure == nil && !store.presentingReply && store.draft.isEmpty && store.attachments.isEmpty)
     }
 
     private var available: Int { AttachmentImport.maxCount - store.attachments.count }
@@ -45,6 +47,10 @@ struct Composer: View {
 
     var body: some View {
         inputBar
+        .fullScreenCover(item: $gallery) { ImageLightbox(store: store, selection: $0) }
+        .onChange(of: store.attachments.isEmpty) { _, empty in
+            if empty { draftIdentity.clear() }
+        }
         .onChange(of:interactingWithSystem) { _, value in systemInteraction = value }
         .onChange(of:store.requestedPhotos) {
             if available > 0 && pending == nil { pickingPhotos = true }
@@ -78,9 +84,7 @@ struct Composer: View {
             Button("打开设置") {
                 if let url = URL(string: UIApplication.openSettingsURLString) {
                     openingSettings = true
-                    openURL(url) { accepted in
-                        if !accepted { Task { @MainActor in openingSettings = false } }
-                    }
+                    openURL(url) { accepted in if !accepted { openingSettings = false } }
                 }
             }
         } message: {
@@ -93,7 +97,7 @@ struct Composer: View {
         }
         .onDisappear {
             dictation.cancel()
-            if !takingPhoto && !pickingFiles && !pickingPhotos && !openingSettings {
+            if gallery == nil && !takingPhoto && !pickingFiles && !pickingPhotos && !openingSettings {
                 systemInteraction = false
             }
         }
@@ -120,8 +124,9 @@ struct Composer: View {
                 }
                 HStack(alignment: .bottom, spacing: 2) {
                     addMenu
-                    TextField(store.current.id == "dots" ? "给 Dot 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
+                    TextField(store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
                         .focused(focus)
+                        .multilineTextAlignment(store.current.id == "dots" && store.draft.isEmpty && !focus.wrappedValue ? .center : .leading)
                         .textFieldStyle(.plain)
                         .font(.body)
                         .lineLimit(1...((verticalSize == .compact || typeSize.isAccessibilitySize) ? 2 : 6))
@@ -137,16 +142,23 @@ struct Composer: View {
                     }
                     HStack(spacing:0) {
                         if showingVoice { voiceControls }
-                        else { action.transition(.opacity) }
+                        else {
+                            if !store.presentingReply && store.deliveryFailure == nil &&
+                                store.draft.isEmpty && !store.attachments.isEmpty {
+                                voiceControls
+                            }
+                            action.transition(.opacity)
+                        }
                     }
                     .animation(reduced ? nil : .spring(duration:0.2,bounce:0),value:showingVoice)
                 }
             }
             .padding(3)
-            .glassEffect(.regular, in: .rect(cornerRadius: 25))
+            .glassEffect(.regular, in: .rect(cornerRadius: 26))
         }
         .padding(.horizontal, typeSize.isAccessibilitySize ? 10 : 18)
         .padding(.vertical, 5)
+        .sensoryFeedback(.selection, trigger: dictation.phase == .recording)
     }
 
     private struct ImportKey: Equatable {
@@ -184,34 +196,23 @@ struct Composer: View {
         if dictation.phase != .idle {
             Button("取消听写",systemImage:"xmark") { dictation.cancel() }
                 .labelStyle(.iconOnly).buttonStyle(.plain).frame(minWidth:44,minHeight:44)
-        } else if !typeSize.isAccessibilitySize {
-            Button {
-                dictation.toggle(store)
-            } label: {
-                Image(systemName:"mic")
-                    .font(.title2.weight(.medium))
-                    .frame(width:44,height:44)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("开始听写")
         }
-        Button {
-            dictation.toggle(store)
-        } label: {
-            ZStack {
-                Circle().fill(dictation.phase == .recording ? Color.red : Color.blue).frame(width:34,height:34)
-                if dictation.phase == .transcribing || dictation.phase == .permission {
-                    ProgressView().controlSize(.small).tint(.white)
-                } else {
-                    Image(systemName:dictation.phase == .recording ? "stop.fill" : "waveform")
-                        .font(.body.weight(.semibold)).foregroundStyle(.white)
-                        .contentTransition(.symbolEffect(.replace))
-                }
-            }.frame(width:44,height:44).contentShape(Circle())
-        }.buttonStyle(.plain)
-        .accessibilityLabel(dictation.phase == .recording ? "结束录音并转文字" : "语音转文字")
-        .sensoryFeedback(.selection,trigger:dictation.phase == .recording)
+        switch dictation.phase {
+        case .idle:
+            Button { dictation.toggle(store) } label: {
+                Image(systemName: "mic").font(.title2.weight(.medium)).foregroundStyle(.primary)
+                    .frame(width: 44, height: 44).contentShape(Circle())
+            }.buttonStyle(.plain).accessibilityLabel("开始听写")
+        case .recording:
+            Button { dictation.toggle(store) } label: {
+                Image(systemName: "stop.fill").foregroundStyle(.white)
+                    .frame(width: 34, height: 34).background(.red, in: Circle())
+                    .frame(width: 44, height: 44).contentShape(Circle())
+            }.buttonStyle(.plain).accessibilityLabel("正在录音，结束并转文字")
+        case .permission, .transcribing:
+            ProgressView().frame(width: 44, height: 44)
+                .accessibilityLabel(dictation.phase == .permission ? "正在请求权限" : "正在转文字")
+        }
     }
 
     private var action: some View {
@@ -237,7 +238,42 @@ struct Composer: View {
         }
         .buttonStyle(PressFeedback())
         .accessibilityLabel(store.deliveryFailure != nil ? "取消发送" : busy ? "停止生成" : "发送消息")
-        .disabled(!busy && !canSend)
+        .disabled(store.deliveryFailure == nil && !busy && !canSend)
+    }
+
+    // A file picker can supply different photos with the same name and length.
+    // Compare only matching candidates and keep identities for the current strip.
+    private final class DraftIdentity {
+        private var previous: [DraftItem] = []
+
+        func items(_ files: [Attachment], chat: String, project: String) -> [DraftItem] {
+            var remaining = previous
+            let images = MessageMedia.images(files, project: project)
+            previous = files.enumerated().map { index, file in
+                let key = "\(chat)/draft/\(project)/\(file.path ?? file.name)/\(file.data?.utf8.count ?? 0)"
+                let id: String
+                if let match = remaining.firstIndex(where: { $0.key == key && $0.file == file }) {
+                    id = remaining.remove(at: match).id
+                } else {
+                    id = "\(key)/\(UUID().uuidString)"
+                }
+                let photo = images.first(where: { $0.index == index }).map { media in
+                    PhotoSource(chat: chat, message: "draft", media: media, base64: file.data, draftKey: id)
+                }
+                return DraftItem(id: id, key: key, index: index, file: file, photo: photo)
+            }
+            return previous
+        }
+
+        func clear() { previous.removeAll() }
+    }
+
+    private struct DraftItem: Identifiable {
+        let id: String
+        let key: String
+        let index: Int
+        let file: Attachment
+        let photo: PhotoSource?
     }
 
     private var attachments: some View {
@@ -252,29 +288,49 @@ struct Composer: View {
                     }
                     .buttonStyle(.bordered)
                 }
-                // Indexing avoids hashing multi-megabyte payloads when the draft changes.
-                ForEach(Array(store.attachments.enumerated()), id: \.offset) { index, attachment in
-                    HStack(spacing: 5) {
-                        Image(systemName: attachment.path == nil ? "paperclip" : "server.rack")
-                        Text(verbatim: attachment.name)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 140)
-                        Button {
-                            if store.attachments.indices.contains(index) {
-                                store.attachments.remove(at: index)
-                            }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                let items = draftIdentity.items(store.attachments, chat: store.current.id, project: store.current.projectId)
+                let photos = items.compactMap(\.photo)
+                ForEach(items) { item in
+                    let index = item.index
+                    let attachment = item.file
+                    if let source = item.photo {
+                        PhotoThumbnail(store: store, source: source, size: 68) {
+                            focus.wrappedValue = false
+                            gallery = PhotoSelection(photos: photos, id: source.id)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("移除附件 \(attachment.name)")
+                        .id(source.id)
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                if store.attachments.indices.contains(index) { store.attachments.remove(at: index) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
+                                    .foregroundStyle(.white, .black.opacity(0.7)).font(.title3)
+                                    .frame(width: 36, height: 36).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("移除附件 \(attachment.name)")
+                        }
+                    } else {
+                        HStack(spacing: 5) {
+                            Image(systemName: attachment.path == nil ? "paperclip" : "server.rack")
+                            Text(verbatim: attachment.name)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 140)
+                            Button {
+                                if store.attachments.indices.contains(index) {
+                                    store.attachments.remove(at: index)
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除附件 \(attachment.name)")
+                        }
+                        .font(.subheadline)
+                        .padding(.leading, 12)
+                        .background(.quaternary, in: Capsule())
                     }
-                    .font(.subheadline)
-                    .padding(.leading, 12)
-                    .background(.quaternary, in: Capsule())
                 }
             }
             .padding(.horizontal, 8)

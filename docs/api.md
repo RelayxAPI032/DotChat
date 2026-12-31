@@ -27,3 +27,27 @@ Concurrent identical submissions wait for the same acceptance. SQLite commits a 
 The sequence counter is shared by all chats in the running server process and resets on restart. Reconnect with a fresh /state and a latest /messages page for the selected chat. Keep separate snapshot sequence numbers for headers and messages. Buffer incoming events while snapshots load, discard events at or below their corresponding snapshot sequence, and merge messages by ID within the correct chat. A gap in the full stream requires resynchronization. While WSS is unavailable, poll HTTPS snapshots for pending work. Closing the socket leaves server tasks running.
 
 Simultaneous /models requests share a single catalog lookup. Each accepted model turn uses its own Codex app-server process with the validated working directory and approval policy. Later turns resume the stored thread ID. A warm process shared across workspaces could inherit the wrong startup configuration or approval state, so opening the app does not launch a speculative conversation.
+
+## Dot identity
+
+GET /dots returns {name, role, user, memory, timezone, tasks, revision}. The default name is "Dot".
+POST /dots/profile accepts optional name alongside the existing profile fields. POST /chat accepts
+{id:"dots", title} but rejects delete:true and archived:true. Names are trimmed to 1–24 Unicode
+code points and cannot contain control characters or line breaks. A rename increments the profile
+revision and broadcasts the updated chat header. The fixed chat ID remains "dots".
+Direct rename messages without attachments complete locally. For creative naming requests the
+server consumes a final [[DOT_NAME:…]] line internally. Scheduled runs cannot rename Dot.
+
+## Message images
+
+Message.files remains the ordered string array. Optional media contains image entries
+{index, name, kind:"image", projectId?, path?}. The zero-based index refers to files, including
+non-images. For a project reference use GET /file with its projectId and path. Older messages
+may omit media. Clients may infer images by extension and fall back to the filename.
+
+Authenticated GET /upload?chatId=…&messageId=…&index=… reads an uploaded attachment by chat
+(UUID or dots), message UUID and integer index 0–11. No client path is accepted. Missing or unsafe
+files return 404, invalid queries 400 and missing authorization 401. Responses are limited to
+12 MiB, use image/jpeg, image/png, image/webp, image/gif, image/heic, image/heif or
+application/octet-stream, and include Cache-Control private, max-age=86400 and
+X-Content-Type-Options nosniff.

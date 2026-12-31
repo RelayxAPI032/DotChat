@@ -7,7 +7,11 @@ export interface Chat {
   id:string; title:string; projectId:string; pinned:boolean; archived:boolean; updated:number;
   status:string; mode:Mode; model:string; effort:string;
 }
+export interface MessageMedia {
+  index:number; name:string; kind:'image'; projectId?:string; path?:string;
+}
 export interface Message {
+  media?:MessageMedia[];
   id:string; role:string; text:string; created:number; tools:string[]; diff:string; usage:string;
   proposal?:string; model?:string; approvals:{id:string;text:string}[]; files:string[];
 }
@@ -35,7 +39,7 @@ export class Database {
         id TEXT PRIMARY KEY REFERENCES requests(id), fingerprint TEXT
       );
     `);
-    if (!this.get('dots')) this.save(chat('dots','Dots'));
+    if (!this.get('dots')) this.save(chat('dots','Dot'));
     for(const c of this.list()) {
       if(!['running','approval'].includes(c.status)) continue;
       this.transaction(()=>{
@@ -89,6 +93,10 @@ export class Database {
   }
   put(id:string,m:Message) {
     this.db.prepare('INSERT INTO messages(id,chat,content) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET content=excluded.content WHERE chat=excluded.chat').run(m.id,id,JSON.stringify(m));
+  }
+  getMessage(chatId:string,id:string):Message|undefined {
+    const row=this.db.prepare('SELECT content FROM messages WHERE chat=? AND id=?').get(chatId,id);
+    return row && JSON.parse(String(row.content));
   }
   through(id:string, last?:string): Message[] {
     const rows=this.db.prepare('SELECT content FROM messages WHERE chat=? AND seq <= CASE WHEN ? IS NULL THEN 9223372036854775807 ELSE (SELECT seq FROM messages WHERE chat=? AND id=?) END ORDER BY seq DESC LIMIT 50')

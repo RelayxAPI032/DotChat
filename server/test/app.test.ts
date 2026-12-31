@@ -327,3 +327,58 @@ test('v1.1 requests survive migration, restart, cancelled submissions and deleti
  assert.equal(service.turns.db.list().length,1);
  assert.equal(calls,1);
 });
+
+test('Dot rename in chat, profile, header and split model output',async t=>{
+ const {post,get,runs,turns}=await setup(t);
+ const send=(text:string)=>post('/send',{id:'dots',text,requestId:randomUUID()});
+ assert.equal((await send('以后叫你小云')).statusCode,200);
+ assert.equal(runs.length,0);
+ assert.equal(turns.db.get('dots')?.title,'小云');
+ const profile=(await get('/dots')).json();
+ assert.equal(profile.name,'小云');
+ assert.equal((await post('/dots/profile',{...profile,name:'Nova'})).statusCode,200);
+ assert.equal(turns.db.get('dots')?.title,'Nova');
+ assert.equal((await post('/chat',{id:'dots',title:'Star'})).statusCode,200);
+ assert.equal((await get('/dots')).json().name,'Star');
+ for(const change of [{archived:true},{delete:true},{title:'x'.repeat(25)},{title:'x\ny'}])
+   assert.equal((await post('/chat',{id:'dots',...change})).statusCode,400);
+ turns.engine.run=async(_,emit)=>{
+   for(const text of ['好呀\n[','[DOT_','NAME:云朵]]']){
+     emit({type:'delta',text});
+     turns.active.get('dots')!.flush();
+     assert.doesNotMatch(turns.db.page('dots').messages.at(-1)!.text,/\[/);
+   }
+ };
+ assert.equal((await send('给自己想个新名字吧')).statusCode,200);
+ await turns.active.get('dots')?.completion;
+ assert.equal(turns.db.get('dots')?.title,'云朵');
+ assert.equal(turns.db.page('dots').messages.at(-1)?.text,'好呀');
+});
+
+test('image metadata and private uploads are scoped to chat, message and index',async t=>{
+ const {post,get,send,app,turns,finish}=await setup(t);
+ const bytes=Buffer.from('photo');
+ const name='照片.JPG';
+ const attachments=[{name:'notes.txt',data:'YQ=='},{name,data:bytes.toString('base64')}];
+ assert.equal((await post('/send',{...send,attachments})).statusCode,200);
+ finish();await turns.active.get(send.id)?.completion;
+ const row=turns.db.getMessage(send.id,send.requestId)!;
+ assert.deepEqual(row.files,['notes.txt',name]);
+ assert.deepEqual(row.media,[{index:1,name,kind:'image'}]);
+ const url='/upload?chatId='+send.id+'&messageId='+send.requestId+'&index=1';
+ assert.equal((await app.inject({url})).statusCode,401);
+ const result=await get(url);
+ assert.equal(result.statusCode,200);
+ assert.equal(result.headers['content-type'],'image/jpeg');
+ assert.equal(result.headers['x-content-type-options'],'nosniff');
+ assert.deepEqual(result.rawPayload,bytes);
+ assert.equal((await get(url.replace(send.id,'dots'))).statusCode,404);
+ assert.equal((await get(url+'2')).statusCode,400);
+ assert.equal((await get(url+'&path=..%2Fsecret')).statusCode,400);
+ delete row.media;
+ turns.db.put(send.id,row);
+ assert.equal((await get(url)).statusCode,200);
+ row.files[1]='../0/notes.txt';
+ turns.db.put(send.id,row);
+ assert.equal((await get(url)).statusCode,404);
+});

@@ -136,3 +136,33 @@ test('Dots holds a single scheduled run, skips paused jobs, and persists occurre
   await Promise.resolve();
   assert.equal(events.length,2);
 });
+
+test('direct names are bounded, persist and leave schedule edits alone',async t=>{
+  const {dots,dir}=setup(t);
+  for(const prefix of ['改名叫','改名为','改名成','改名 ','把你的名字改成','把名字改为','将dot名字改成',
+    '把Dot改名叫','把你自己改名叫','给你改名叫','给你改个名字叫','给你起个名字叫','给你取名叫',
+    '以后叫你','你以后叫','从现在开始你叫','你就叫','你现在叫','你的新名字是','你的名字叫']){
+    assert.equal(dots.extractRename(prefix+'「小云」吧！'),'小云',prefix);
+  }
+  for(const prefix of ['rename dot to','rename yourself to','change your name to','your name is now','call yourself'])
+    assert.equal(dots.extractRename(prefix+' "Nova".'),'Nova');
+  for(const text of ['把检查日志任务改成每天九点','改成每个工作日上午十点半','改名叫','改名叫小\n云','改名叫'+'云'.repeat(25)])
+    assert.equal(dots.extractRename(text),undefined);
+  assert.equal(dots.rename(' Nova '),'Nova');
+  assert.match(dots.instructions(),/你当前的名字是：Nova/);
+  const again=new Dots(dir,async()=>{});
+  try {assert.equal(again.name,'Nova')} finally {again.close()}
+});
+
+test('polite rename requests may address Dot by its current name',t=>{
+  const {dots}=setup(t);
+  for(const text of ['帮我把你的名字改成小云','以后你就叫小云吧','请帮我给你起名叫小云','叫你小云',
+    '你的名字改成小云','你的名字改为小云'])assert.equal(dots.extractRename(text),'小云',text);
+  dots.rename('小云');
+  for(const text of ['把小云的名字改成团子','把你的名字改成团子，好吗？','小云改名叫团子, 可以吗？'])
+    assert.equal(dots.extractRename(text),'团子',text);
+  assert.equal(dots.extractRename('把检查日志任务改成每天九点'),undefined);
+  dots.rename('A.+');
+  assert.equal(dots.extractRename('A.+改名叫团子'),'团子');
+  assert.equal(dots.extractRename('ABC改名叫团子'),undefined);
+});

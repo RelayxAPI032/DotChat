@@ -14,7 +14,8 @@ struct PendingSend: Codable, Sendable {
     var automatic = true
     var local: Message {
         Message(id: body.requestId, role: "user", text: body.text, created: created,
-                files: body.attachments.map(\.name))
+                files: body.attachments.map(\.name),
+                media: MessageMedia.images(body.attachments, project: body.projectId))
     }
 }
 

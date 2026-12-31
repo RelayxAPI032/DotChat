@@ -57,6 +57,12 @@ private actor LocalHistory {
     let api: API
     var current = Chat(id: UUID().uuidString, title: "新对话")
     var chats: [Chat] = []
+    var dotName: String {
+        let title = current.id == "dots" ? current.title : chats.first { $0.id == "dots" }?.title
+        let value = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? "Dot" : value
+    }
+    let imageCache = MessageImageCache()
     var messages: [Message] = []
     var projects: [Project] = []
     var models: [ModelOption] = []
@@ -236,6 +242,7 @@ private actor LocalHistory {
                             restoreInput(local)
                         } else { keepCopy(local) }
                     }
+                    imageCache.seed(item.body)
                     delivery.pending[id] = item
                 }
                 if !pickedModel {
@@ -388,7 +395,7 @@ private actor LocalHistory {
         }
     }
 
-    private func synchronize() {
+    func synchronize() {
         guard running else { return }
         stateRevision += 1
         let sync = stateRevision
@@ -460,6 +467,7 @@ private actor LocalHistory {
         queued = []
     }
     func clearCache() {
+        imageCache.clear()
         discarded = true
         saveTask?.cancel()
         restoring?.cancel()
@@ -713,6 +721,7 @@ private actor LocalHistory {
         let body = Outgoing(id:c.id, requestId:UUID().uuidString, text:draft, model:c.model, effort:c.effort,
                             mode:c.mode, projectId:c.projectId, attachments:attachments)
         let item = PendingSend(body:body, chat:c, created:Int64(Date().timeIntervalSince1970 * 1000))
+        imageCache.seed(body)
         delivery.pending[c.id] = item
         delivery.drafts[c.id] = nil
         current.status = "running"

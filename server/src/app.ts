@@ -2,7 +2,9 @@ import Fastify from 'fastify';
 import ws from '@fastify/websocket';
 import type {WebSocket} from 'ws';
 import {mkdirSync, realpathSync, statSync, rmSync} from 'node:fs';
-import {resolve,sep, isAbsolute, parse} from 'node:path';
+import {lstat,realpath,open} from 'node:fs/promises';
+import {constants} from 'node:fs';
+import {extname,resolve,sep, isAbsolute, parse} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {Auth} from './auth.js';
@@ -79,6 +81,32 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     turns.active.get(id)?.flush();
     return {...db.page(id,before),seq};
   });
+  app.get('/upload',async(req,reply)=>{
+    const {chatId,messageId,index}=z.object({
+      chatId:idSchema,messageId:z.uuid(),index:z.coerce.number().int().min(0).max(11)
+    }).strict().parse(req.query);
+    const row=db.getMessage(chatId,messageId)??fail(404,'附件不存在');
+    const media=row.media?.find(item=>item.index===index);
+    const name=media?.name??row.files[index];
+    if(media?.path||!name||name==='.'||name==='..'||/[\\/:\x00]/.test(name))fail(404,'附件不存在');
+    const root=resolve(dir,'uploads');
+    const file=resolve(root,chatId,messageId,String(index),name);
+    const unavailable=()=>fail(404,'附件不存在');
+    if(!file.startsWith(root+sep)||await realpath(file).catch(unavailable)!==file)unavailable();
+    const info=await lstat(file).catch(unavailable);
+    if(!info.isFile()||info.nlink!==1||info.size>12*1024*1024)unavailable();
+    const handle=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW).catch(unavailable);
+    try {
+      const actual=await handle.stat();
+      if(actual.dev!==info.dev||actual.ino!==info.ino||actual.nlink!==1||actual.size!==info.size)unavailable();
+      const types:Record<string,string>={'.jpg':'jpeg','.jpeg':'jpeg','.png':'png','.gif':'gif',
+        '.webp':'webp','.heic':'heic','.heif':'heif'};
+      const type=types[extname(name).toLowerCase()];
+      return reply.type(type?'image/'+type:'application/octet-stream')
+        .header('Cache-Control','private, max-age=86400').header('X-Content-Type-Options','nosniff')
+        .send(await handle.readFile());
+    } finally { await handle.close(); }
+  });
   app.post('/send',async req=>{await turns.submit(req.body);return ok});
   app.post('/branch',async req=>{
     const {id,messageId}=z.object({id:idSchema,messageId:z.string().min(1).max(128)}).parse(req.body);
@@ -125,7 +153,7 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
       archived:z.boolean().optional(),delete:z.boolean().optional(),projectId:z.string().optional()}).parse(req.body);
     const c=db.get(id)??fail(404,'对话不存在');
     if(turns.busy(id))fail(409,'请等本轮对话结束后再操作');
-    if(id==='dots'&&(remove||fields.archived||fields.title&&fields.title!=='Dots'))fail(400,'Dots 为固定对话');
+    if(id==='dots'&&(remove||fields.archived))fail(400,'Dots 为固定对话');
     if(remove){
       // idSchema validates a UUID. Never delete chat.projectId or any configured workspace.
       rmSync(resolve(dir,'uploads',id),{recursive:true,force:true});
@@ -133,8 +161,10 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
       push({type:'delete',chatId:id});
       return ok;
     }
+    if(fields.projectId!=null&&fields.projectId!==c.projectId)turns.project(fields.projectId);
+    if(id==='dots'&&fields.title)fields.title=turns.dots.rename((req.body as {title:string}).title);
     if(fields.projectId!=null&&fields.projectId!==c.projectId){
-      turns.project(fields.projectId); db.link(id,null);c.mode='read-only';
+      db.link(id,null);c.mode='read-only';
     }
     Object.assign(c,fields);
     turns.header(c);
@@ -166,6 +196,10 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   turns.dots.routes(app,()=>{
     if(turns.busy('dots')) fail(409,'请等待 Dots 本轮对话结束');
     db.link('dots',null);
+  },name=>{
+    const c=turns.active.get('dots')?.c??db.get('dots')!;
+    c.title=name;
+    turns.header(c);
   });
   fileRoutes(app,projects);
   return {app,auth,turns};

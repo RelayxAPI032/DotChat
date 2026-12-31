@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 
 private struct DotsProfile: Codable, Equatable, Sendable {
+    var name: String?
     var role: String
     var user: String
     var memory: String
@@ -338,7 +339,10 @@ private struct ProfileEditor: View {
     }
 
     private var valid: Bool {
-        draft.role.utf16.count <= 6000 && draft.user.utf16.count <= 4000 &&
+        let name = (draft.name ?? "Dot").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (1...24).contains(name.unicodeScalars.count) &&
+            (draft.name ?? "").rangeOfCharacter(from: CharacterSet.controlCharacters.union(.newlines)) == nil &&
+            draft.role.utf16.count <= 6000 && draft.user.utf16.count <= 4000 &&
             draft.memory.utf16.count <= 16000 && !draft.timezone.isEmpty
     }
 
@@ -346,6 +350,9 @@ private struct ProfileEditor: View {
         DotsEditor(title: "个性化", dirty: draft != initial, valid: valid) {
             try await api.saveDots("/dots/profile", draft)
         } content: {
+            Section {
+                TextField("Dot 名称", text: Binding(get: { draft.name ?? "Dot" }, set: { draft.name = $0 }))
+            } header: { Text("Dot 名称") } footer: { Text("请输入 1 至 24 个字符。") }
             DotsField("Dots 的角色", hint: "希望 Dots 如何回答？", text: $draft.role, limit: 6000)
             DotsField("个人偏好", hint: "称呼、语言和工作习惯", text: $draft.user, limit: 4000)
             DotsField("长期记忆", hint: "希望 Dots 记住的内容", text: $draft.memory, limit: 16000)

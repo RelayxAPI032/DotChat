@@ -4,13 +4,14 @@ import SwiftUI
     @State private var store = Store(api: API(url: URL(string: "https://example.invalid")!, token: ""))
     @State private var restoring = true
     @State private var systemInteraction = false
+    @State private var viewingPhoto = false
     @State private var resetOnReturn = false
     @State private var homeGeneration = 0
     @AppStorage("appearance") private var appearance = "auto"
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
-            Home(store: store, restoring: restoring, systemInteraction: $systemInteraction) { api in
+            Home(store: store, restoring: restoring, systemInteraction: $systemInteraction, viewingPhoto: $viewingPhoto) { api in
                 replaceDevice(api, restoringDevice: false)
             }
             .id(homeGeneration)
@@ -44,7 +45,7 @@ import SwiftUI
             }
             .onChange(of: phase) { _, p in
                 if p == .background {
-                    resetOnReturn = !systemInteraction
+                    resetOnReturn = !systemInteraction && !viewingPhoto
                     store.disconnect()
                     return
                 }
@@ -65,7 +66,7 @@ import SwiftUI
         let fresh = Store(api: api ?? API(url: URL(string:"https://example.invalid")!,token:""))
         if api != nil && old.api.token.isEmpty {
             if old.current.id == "dots" {
-                fresh.current = Chat(id:"dots",title:"Dots")
+                fresh.current = Chat(id:"dots",title:"Dot")
             } else {
                 fresh.current.id = old.current.id
             }
@@ -76,6 +77,7 @@ import SwiftUI
         if !restoringDevice {
             restoring = false
             systemInteraction = false
+            viewingPhoto = false
             old.clearCache()
             homeGeneration += 1
         }
@@ -110,6 +112,7 @@ private struct Home: View {
     @Bindable var store: Store
     let restoring: Bool
     @Binding var systemInteraction: Bool
+    @Binding var viewingPhoto: Bool
     let connect: (API?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var open = false
@@ -168,7 +171,7 @@ private struct Home: View {
         reveal(false)
         if next == .assistant && !dots {
             previous = store.current
-            store.select(store.chats.first(where: { $0.id == "dots" }) ?? Chat(id:"dots",title:"Dots"))
+            store.select(store.chats.first(where: { $0.id == "dots" }) ?? Chat(id:"dots",title:"Dot"))
         } else if next == .chats && dots {
             if let previous, previous.updated == 0 || store.chats.contains(where:{$0.id == previous.id}) {
                 store.select(previous)
@@ -176,6 +179,99 @@ private struct Home: View {
         }
         tab = next
     }
+    @Namespace private var tabNS
+    @GestureState private var scrub: CGFloat?
+    private var compactBar: some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 0) {
+                tabItem(.chats, "TabHome", 22, "聊天")
+                tabItem(.assistant, "TabDot", 24, store.dotName)
+                tabItem(.account, "TabApps", 21, "我的")
+            }
+            .padding(4)
+            .glassEffect(.regular, in: .capsule)
+            .contentShape(Capsule())
+            .simultaneousGesture(DragGesture(minimumDistance: 5)
+                .updating($scrub) { value, state, _ in
+                    state = min(184, max(40, value.location.x))
+                }
+                .onChanged { value in scrubTo(value.location.x) }
+                .onEnded { value in scrubTo(value.location.x) })
+        }
+    }
+
+    private func scrubTo(_ x: CGFloat) {
+        let index = min(2, max(0, Int((x - 4) / 72)))
+        if let next = Destination(rawValue: index) {
+            withAnimation(reduced ? nil : .snappy(duration: 0.24)) { chooseTab(next) }
+        }
+    }
+
+    private func tabItem(_ destination: Destination, _ asset: String, _ size: CGFloat, _ label: String) -> some View {
+        let selected = tab == destination
+        return Button {
+            withAnimation(reduced ? nil : .snappy(duration: 0.26)) { chooseTab(destination) }
+        } label: {
+            Image(asset).renderingMode(.template).resizable().scaledToFit()
+                .frame(width: size, height: size)
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .frame(width: 72, height: 40)
+                .contentShape(Rectangle().inset(by: -2))
+        }
+        .buttonStyle(.plain)
+        .background {
+            if selected {
+                Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.21 : 0.09))
+                    .matchedGeometryEffect(id: "activeTab", in: tabNS)
+                    .offset(x: scrub.map { $0 - 40 - CGFloat(destination.rawValue) * 72 } ?? 0)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var dotHeader: some View {
+        GlassEffectContainer(spacing: 12) {
+            ZStack(alignment: .top) {
+                HStack {
+                    Button { reveal(true) } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Capsule().frame(width: 18, height: 2.2)
+                            Capsule().frame(width: 11, height: 2.2)
+                        }.frame(width: 24, height: 24)
+                    }
+                    .accessibilityLabel("侧边栏")
+                    Spacer()
+                    Menu {
+                        Button("Dot 设置", systemImage: "slider.horizontal.3") { show(.dots) }
+                        Divider()
+                        modelControls
+                    } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
+                    .menuStyle(.button)
+                    .accessibilityLabel("\(store.dotName) 设置与模型")
+                }
+                .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
+                .padding(.horizontal, 16)
+                Button { show(.dots) } label: {
+                    VStack(spacing: -10) {
+                        Image("DotMascot").resizable().scaledToFit().frame(width: 54, height: 54).zIndex(1)
+                        Text(store.dotName).font(.headline.weight(.semibold)).foregroundStyle(.primary)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                            .padding(.horizontal, 16).padding(.vertical, 7)
+                            .glassEffect(.regular.interactive(), in: .capsule)
+                    }
+                    .animation(reduced ? nil : .snappy(duration: 0.25), value: store.dotName)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(store.dotName)，打开设置")
+                .padding(.horizontal, 72)
+            }
+            .foregroundStyle(.primary)
+            .padding(.top, 4)
+        }
+    }
+
     private var selection: Binding<Destination> {
         Binding(get:{tab}, set:{chooseTab($0)})
     }
@@ -194,14 +290,21 @@ private struct Home: View {
                     Tab("聊天",systemImage:"bubble.left.and.bubble.right",value:Destination.chats) {
                         conversation(false)
                     }
-                    Tab("Dot",systemImage:"circle.hexagongrid",value:Destination.assistant) {
+                    Tab(store.dotName,systemImage:"circle.hexagongrid",value:Destination.assistant) {
                         conversation(true)
                     }
                     Tab("我的",systemImage:"person.crop.circle",value:Destination.account) {
                         options(.settings)
                     }
                 }
-                .tabBarMinimizeBehavior(.never)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if !editing {
+                        compactBar.padding(.vertical, 4)
+                            .transition(reduced ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(reduced ? nil : .snappy(duration: 0.22), value: editing)
+                .sensoryFeedback(.selection, trigger: tab)
                 .overlay {
                     if x > 0 {
                         Color(uiColor:.systemBackground).opacity(0.47 * x / width).ignoresSafeArea()
@@ -254,7 +357,7 @@ private struct Home: View {
             case .files: FileBrowser(api:store.api,projects:store.projects) { project,path in
                 store.attach(project,path:path); panel = nil
             }
-            case .dots: DotsSettings(api:store.api)
+            case .dots: DotsSettings(api:store.api).onDisappear { store.synchronize() }
             case .history: ImportList(store:store)
             case .settings, .projects: options(target)
             case .images: EmptyView()
@@ -264,7 +367,7 @@ private struct Home: View {
         .onAppear {
             if CommandLine.arguments.contains("-previewSidebar") {
                 store.chats = [
-                    Chat(id:"dots",title:"Dots"),
+                    Chat(id:"dots",title:"Dot"),
                     Chat(id:"sample-1",title:"项目改动与测试",pinned:true),
                     Chat(id:"sample-2",title:"整理周末旅行清单"),
                     Chat(id:"sample-3",title:"部署说明检查",status:"running")
@@ -276,7 +379,7 @@ private struct Home: View {
                 chooseTab(.assistant)
                 store.messages = [
                     Message(id:"dotUser",role:"user",text:"一起整理一下这周的计划吧。",created:0),
-                    Message(id:"dotReply",role:"assistant",text:"好，先从最重要的事情开始。\n\n把三件最想完成的事发给我，我会帮你排出顺序，给周末留点空闲。",created:1)
+                    Message(id:"dotReply",role:"assistant",text:"好呀，我们把这周最重要的三件事排在前面。\n\n| 时间 | 计划 | 预计用时 |\n| --- | --- | ---: |\n| 周一上午 | 整理项目资料 | 45 分钟 |\n| 周三下午 | 跟进团队反馈 | 30 分钟 |\n| 周五下午 | 回顾本周进展 | 20 分钟 |\n\n周末先留空，给自己一点休息的时间。",created:1)
                 ]
             }
             if CommandLine.arguments.contains("-previewWaiting") {
@@ -315,7 +418,7 @@ private struct Home: View {
         NavigationStack {
             Group {
                 if assistant == dots {
-                    Transcript(store:store)
+                    Transcript(store: store, systemInteraction: $viewingPhoto)
                 } else { Color.clear }
             }
             .frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -342,8 +445,10 @@ private struct Home: View {
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { conversationToolbar(assistant) }
-            .toolbar(editing && assistant == dots ? .hidden : .automatic, for:.tabBar)
+            .toolbar { if !assistant { conversationToolbar } }
+            .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
+            .toolbar(.hidden, for: .tabBar)
+            .overlay(alignment: .top) { if assistant { dotHeader } }
         }
     }
 
@@ -355,7 +460,7 @@ private struct Home: View {
         !store.messages.isEmpty || store.current.updated > 0 || store.current.busy
     }
 
-    @ToolbarContentBuilder private func conversationToolbar(_ assistant: Bool) -> some ToolbarContent {
+    @ToolbarContentBuilder private var conversationToolbar: some ToolbarContent {
         ToolbarItem(placement:.topBarLeading) {
             Button { reveal(true) } label: {
                 VStack(alignment:.leading,spacing:5) {
@@ -364,50 +469,38 @@ private struct Home: View {
                 }.foregroundStyle(Color.primary).frame(width:22,height:22)
             }.accessibilityLabel("侧边栏")
         }
-        if assistant {
-            ToolbarItem(placement:.principal) {
-                Text("Dot").font(.headline)
-            }
-            ToolbarItemGroup(placement:.topBarTrailing) {
-                Menu { modelControls } label: {
-                    Image(systemName:"cpu")
-                }.accessibilityLabel("选择 Dot 模型与推理强度")
-                Button("Dot 设置",systemImage:"ellipsis") { show(.dots) }.labelStyle(.iconOnly)
-            }
-        } else {
-            ToolbarSpacer(.fixed, placement:.topBarLeading)
-            ToolbarItem(placement:.topBarLeading) {
-                Menu { modelControls } label: {
-                    HStack(spacing:4) {
-                        Text(store.activeModel?.name ?? (store.current.model.isEmpty ? "Codex" : store.current.model))
-                            .font(.headline).lineLimit(1).truncationMode(.middle)
-                            .frame(maxWidth:147).fixedSize(horizontal:false,vertical:true)
-                        Image(systemName:"chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
-                    }.foregroundStyle(Color.primary)
-                }.accessibilityLabel("选择模型与推理强度")
-            }
-            ToolbarItemGroup(placement:.topBarTrailing) {
-                if hasConversation {
-                    Button("新对话",systemImage:"square.and.pencil") { composeNew() }.labelStyle(.iconOnly)
-                    Menu {
-                        Button("新对话",systemImage:"square.and.pencil") { composeNew() }
-                        Button("选择项目",systemImage:"folder") { show(.projects) }
-                        if store.current.updated > 0 {
-                            Button(store.current.pinned ? "取消置顶" : "置顶",systemImage:"pin") {
-                                var updated = store.current
-                                updated.pinned.toggle()
-                                store.edit(updated)
-                            }.disabled(store.current.busy)
-                            Button(store.current.archived ? "取消归档" : "归档",systemImage:"archivebox") {
-                                var updated = store.current
-                                updated.archived.toggle()
-                                store.edit(updated)
-                            }.disabled(store.current.busy)
-                        }
-                    } label: { Image(systemName:"ellipsis") }.accessibilityLabel("对话选项")
-                } else {
-                    Button("开始聊天",systemImage:"bubble.left") { editing = true }.labelStyle(.iconOnly)
-                }
+        ToolbarSpacer(.fixed, placement:.topBarLeading)
+        ToolbarItem(placement:.topBarLeading) {
+            Menu { modelControls } label: {
+                HStack(spacing:4) {
+                    Text(store.activeModel?.name ?? (store.current.model.isEmpty ? "Codex" : store.current.model))
+                        .font(.headline).lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth:147).fixedSize(horizontal:false,vertical:true)
+                    Image(systemName:"chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                }.foregroundStyle(Color.primary)
+            }.accessibilityLabel("选择模型与推理强度")
+        }
+        ToolbarItemGroup(placement:.topBarTrailing) {
+            if hasConversation {
+                Button("新对话",systemImage:"square.and.pencil") { composeNew() }.labelStyle(.iconOnly)
+                Menu {
+                    Button("新对话",systemImage:"square.and.pencil") { composeNew() }
+                    Button("选择项目",systemImage:"folder") { show(.projects) }
+                    if store.current.updated > 0 {
+                        Button(store.current.pinned ? "取消置顶" : "置顶",systemImage:"pin") {
+                            var updated = store.current
+                            updated.pinned.toggle()
+                            store.edit(updated)
+                        }.disabled(store.current.busy)
+                        Button(store.current.archived ? "取消归档" : "归档",systemImage:"archivebox") {
+                            var updated = store.current
+                            updated.archived.toggle()
+                            store.edit(updated)
+                        }.disabled(store.current.busy)
+                    }
+                } label: { Image(systemName:"ellipsis") }.accessibilityLabel("对话选项")
+            } else {
+                Button("开始聊天",systemImage:"bubble.left") { editing = true }.labelStyle(.iconOnly)
             }
         }
     }
@@ -515,7 +608,9 @@ private struct Home: View {
                         Text(dots ? "切换目录会让 Dots 使用新的 Codex 上下文。长期记忆保留。" : "选择项目会打开新对话。读写权限可以在顶部模型菜单中开启。")
                     }
                 }
-            }.navigationTitle(target == .settings ? "我的" : "项目")
+            }
+                .toolbar(target == .settings ? .hidden : .automatic, for: .tabBar)
+                .navigationTitle(target == .settings ? "我的" : "项目")
                 .toolbar { if target == .projects { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } } }
                 .interactiveDismissDisabled(revoking)
                 .alert("无法确认服务器已撤销授权",isPresented:$revokeFailed) {

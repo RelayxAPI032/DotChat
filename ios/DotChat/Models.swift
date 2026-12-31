@@ -33,6 +33,25 @@ struct Chat: Codable, Identifiable, Hashable, Sendable {
     var effort = ""
     var busy: Bool { status == "running" || status == "approval" }
 }
+struct MessageMedia: Codable, Hashable, Sendable {
+    let index: Int
+    let name: String
+    var kind = "image"
+    var projectId: String?
+    var path: String?
+
+    static func isImage(_ name: String) -> Bool {
+        ["png","jpg","jpeg","gif","webp","heic","heif"].contains((name as NSString).pathExtension.lowercased())
+    }
+
+    static func images(_ files: [Attachment], project: String) -> [MessageMedia] {
+        files.enumerated().compactMap { index, file in
+            guard isImage(file.path ?? file.name) else { return nil }
+            return MessageMedia(index: index, name: file.name, projectId: file.path == nil ? nil : project, path: file.path)
+        }
+    }
+}
+
 struct Message: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var role: String
@@ -44,6 +63,7 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
     var proposal: String?
     var approvals: [Approval] = []
     var files: [String] = []
+    var media: [MessageMedia]?
     var model: String?
 }
 struct Approval: Codable, Identifiable, Equatable, Sendable { var id: String; var text: String }

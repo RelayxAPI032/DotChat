@@ -7,20 +7,26 @@ struct RichText: View {
     let text: String
     var streaming = false
     var fillWidth = true
+    var dotCards = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var reply: ParsedReply?
     @ScaledMetric(relativeTo: .body) private var indent: CGFloat = 14
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let reply, text.hasPrefix(reply.source) {
-                ForEach(reply.blocks.indices, id: \.self) { index in
-                    let block = reply.blocks[index]
-                    content(block)
-                        .padding(.top, index == 0 ? 0 : block.spacing(after: reply.blocks[index - 1]))
-                }
-            } else {
-                Text(verbatim: text)
-            }
+                if dotCards {
+                    let groups = reply.cards
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(groups.indices, id: \.self) { index in
+                            let group = groups[index]
+                            card(table: group.isTable) { blocks(group.blocks) }
+                        }
+                    }
+                } else { blocks(reply.blocks) }
+            } else if dotCards {
+                card(table: false) { Text(verbatim: text) }
+            } else { Text(verbatim: text) }
         }
         .font(.body)
         .lineSpacing(3)
@@ -32,6 +38,25 @@ struct RichText: View {
                 reply = result
             }
         }
+    }
+
+    private func blocks(_ values: [ReplyBlock]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(values.indices, id: \.self) { index in
+                content(values[index])
+                    .padding(.top, index == 0 ? 0 : values[index].spacing(after: values[index - 1]))
+            }
+        }
+    }
+
+    private func card<Content: View>(table: Bool, @ViewBuilder body: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        return body().fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: table ? .infinity : nil, alignment: .leading)
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .background(Color(uiColor: table ? .systemBackground : .secondarySystemBackground), in: shape)
+            .overlay { if table { shape.strokeBorder(Color.primary.opacity(0.10)) } }
+            .padding(.trailing, table || typeSize.isAccessibilitySize ? 0 : 44)
     }
 
     @ViewBuilder private func content(_ block: ReplyBlock) -> some View {
@@ -195,6 +220,23 @@ private enum ReplyBlock: Sendable {
 private final class ParsedReply: Sendable {
     let source: String
     let blocks: [ReplyBlock]
+    struct Card: Sendable {
+        let isTable: Bool
+        var blocks: [ReplyBlock]
+    }
+    var cards: [Card] {
+        var groups: [Card] = []
+        for block in blocks {
+            if case .table = block {
+                groups.append(Card(isTable: true, blocks: [block]))
+            } else if groups.last?.isTable == false {
+                groups[groups.count - 1].blocks.append(block)
+            } else {
+                groups.append(Card(isTable: false, blocks: [block]))
+            }
+        }
+        return groups
+    }
 
     init(source: String, blocks: [ReplyBlock]) {
         self.source = source

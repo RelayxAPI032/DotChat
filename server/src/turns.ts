@@ -40,10 +40,12 @@ export class Turns {
   closed=false;
   constructor(readonly dir:string,readonly db:Database,readonly engine:CodexEngine,
       readonly projects:Project[],readonly push:(event:object)=>void) {
+    const dot=db.get('dots')!;
     this.dots = new Dots(dir, async prompt=>{
       const c = this.db.get('dots')!;
       await this.submit({...c,requestId:randomUUID(),text:prompt,mode:'read-only'},true);
-    });
+    },dot.title);
+    if(dot.title!==this.dots.name)db.save({...dot,title:this.dots.name});
   }
   project(id:string) {
     if(!id) return;
@@ -104,7 +106,7 @@ export class Turns {
         if(total<=12*1024*1024) await writeFile(file,bytes,{mode:0o600,flag:'wx'});
       }
       if(total>12*1024*1024) fail(413,'附件合计超过 12 MiB');
-      if(/\.(png|jpe?g|webp|gif)$/i.test(file)) images.push(file);
+      if(/\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file)) images.push(file);
       else refs.push(file);
     }
     let prompt=(s.text.trim()||'请查看附件')+(refs.length?'\n\n附件路径：'+JSON.stringify(refs):'');
@@ -167,13 +169,22 @@ export class Turns {
       if(changed) input.threadId=undefined;
       const user=message('user',s.text,s.requestId);
       user.files=s.attachments.map(a=>a.name);
+      user.media=s.attachments.flatMap((a,index)=>/\.(png|jpe?g|gif|webp|heic|heif)$/i.test(a.path??a.name)
+        ? [{index,name:a.name,kind:'image' as const,...(a.path?{projectId:s.projectId,path:a.path}:{})}] : []);
       const m=message('assistant','');
       if(s.model)m.model=s.model;
-      if(c.id==='dots'&&!scheduled&&!s.attachments.length) m.proposal=this.dots.propose(s.text);
+      if(c.id==='dots')c.title=this.dots.name;
+      const direct=c.id==='dots'&&!scheduled&&!s.attachments.length;
+      const rename=direct?this.dots.extractRename(s.text):undefined;
+      if(direct&&!rename)m.proposal=this.dots.propose(s.text);
       Object.assign(c,{model:s.model,effort:s.effort,projectId:s.projectId,mode:scheduled?c.mode:s.mode,
-        status:m.proposal?'completed':'running',updated:Date.now(),archived:false});
+        status:rename||m.proposal?'completed':'running',updated:Date.now(),archived:false});
       this.db.transaction(()=>{
         this.db.claim(user.id,c.id,digest);
+        if(rename){
+          c.title=this.dots.rename(rename);
+          m.text='好的，我已经改名为「'+c.title+'」啦。以后就直接叫我 '+c.title+' 吧。';
+        }
         this.db.save(c);
         if(changed) this.db.link(c.id,null);
         this.db.put(c.id,user);
@@ -182,10 +193,10 @@ export class Turns {
       committed=true;
       this.push({type:'chat',chatId:c.id,chat:c});
       for(const msg of [user,m])this.push({type:'message',chatId:c.id,message:msg});
-      if(m.proposal)return {};
+      if(rename||m.proposal)return {};
       const a:Active={c,m,runId:input.id,flush:()=>{}};
       this.active.set(c.id,a);
-      a.completion=this.execute(a,input,s.text);
+      a.completion=this.execute(a,input,s.text,scheduled);
       void a.completion.catch(()=>{}); // terminal error is persisted for the client
       return {completion:a.completion};
     }catch(error){
@@ -203,9 +214,23 @@ export class Turns {
     this.db.put(a.c.id,a.m);
     this.push({type:'message',chatId:a.c.id,message:a.m});
   }
-  async execute(a:Active,input:RunInput,original:string) {
+  async execute(a:Active,input:RunInput,original:string,scheduled:boolean) {
     const {c,m}=a;
     let pending='',timer:NodeJS.Timeout|undefined;
+    const prefix='[[DOT_NAME:';
+    // Hold a split prefix (and everything after a marker) until the final snapshot.
+    let held='';
+    const append=(text:string)=>{
+      if(c.id!=='dots'){pending+=text;return}
+      const chunk=held+text;
+      let cut=chunk.indexOf(prefix);
+      if(cut<0){
+        cut=chunk.length;
+        for(let i=1;i<prefix.length;i++)if(chunk.endsWith(prefix.slice(0,i)))cut=chunk.length-i;
+      }
+      pending+=chunk.slice(0,cut);
+      held=chunk.slice(cut);
+    };
     a.flush=()=>{
       clearTimeout(timer);
       timer=undefined;
@@ -219,7 +244,7 @@ export class Turns {
       if(this.active.get(c.id)!==a)return;
       if(e.type==='thread') { this.db.link(c.id,e.threadId); return; }
       if(e.type==='delta'){
-        pending+=e.text;
+        append(e.text);
         if(!m.text) a.flush();
         else timer??=setTimeout(a.flush,40);
         return;
@@ -238,9 +263,20 @@ export class Turns {
       await this.engine.run(input,emit);
       a.flush();
       c.status='completed';
-      if(c.id==='dots')this.dots.record(original,m.text);
+      if(c.id==='dots'){
+        const name=held.match(/\[\[DOT_NAME:([^\]\r\n]+)\]\]\s*$/u)?.[1];
+        if(held.startsWith(prefix)){
+          m.text=(m.text+held.replace(/\[\[DOT_NAME:[\s\S]*?(?:\]\]|$)/gu,'')).trimEnd();
+        }else m.text+=held;
+        if(!scheduled&&name){
+          try { c.title=this.dots.rename(name); }
+          catch(error){ if(!(error instanceof z.ZodError))throw error; }
+        }
+        this.dots.record(original,m.text);
+      }
     }catch(e){
       a.flush();
+      if(c.id==='dots'&&held&&!held.startsWith(prefix))m.text+=held;
       const stopped=e instanceof Error&&e.name==='AbortError';
       c.status=this.closed?'interrupted':stopped?'stopped':'failed';
       const reason=this.closed?'任务已中断':stopped?'已停止生成':e instanceof Error?e.message.slice(0,320):'Codex 执行失败';
