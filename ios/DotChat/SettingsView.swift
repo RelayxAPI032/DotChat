@@ -32,7 +32,7 @@ struct SettingsView: View {
                 imageSection
                 about
             }
-            .contentMargins(.bottom, 56, for: .scrollContent)
+            .contentMargins(.bottom, 76, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("我的")
             .interactiveDismissDisabled(revoking)
@@ -169,16 +169,16 @@ private struct SettingsLabel: View {
                     .background(tint.opacity(contrast == .increased ? 0.22 : 0.12), in: .rect(cornerRadius: 10))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).foregroundStyle(.primary)
+                    Text(title).foregroundStyle(.primary).lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                     if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 8) }
             Text(status).font(.caption.weight(.medium)).foregroundStyle(contrast == .increased ? Color.primary : statusColor)
-                .lineLimit(typeSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
-                .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(statusColor.opacity(0.1), in: .capsule)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(statusColor.opacity(0.12), in: .capsule)
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
