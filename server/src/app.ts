@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import ws from '@fastify/websocket';
 import type {WebSocket} from 'ws';
-import {mkdirSync, realpathSync, statSync} from 'node:fs';
+import {mkdirSync, realpathSync, statSync, rmSync} from 'node:fs';
 import {resolve,sep, isAbsolute, parse} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -86,7 +86,13 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     const c=db.get(id)??fail(404,'对话不存在');
     if(turns.busy(id))fail(409,'请等本轮对话结束后再操作');
     if(id==='dots'&&(remove||fields.archived||fields.title&&fields.title!=='Dots'))fail(400,'Dots 为固定对话');
-    if(remove){db.remove(id);push({type:'delete',chatId:id});return ok;}
+    if(remove){
+      // idSchema validates a UUID. Never delete chat.projectId or any configured workspace.
+      rmSync(resolve(dir,'uploads',id),{recursive:true,force:true});
+      db.remove(id);
+      push({type:'delete',chatId:id});
+      return ok;
+    }
     if(fields.projectId!=null&&fields.projectId!==c.projectId){
       turns.project(fields.projectId); db.link(id,null);c.mode='read-only';
     }
@@ -117,7 +123,10 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     push({type:'chat',chatId:c.id,chat:c});
     return c;
   });
-  turns.dots.routes(app);
+  turns.dots.routes(app,()=>{
+    if(turns.busy('dots')) fail(409,'请等待 Dots 本轮对话结束');
+    db.link('dots',null);
+  });
   fileRoutes(app,projects);
   return {app,auth,turns};
 }

@@ -61,6 +61,7 @@ struct DotsSettings: View {
     @State private var configuration: DotsConfiguration?
     @State private var editor: Editor?
     @State private var deleting: DotsTask?
+    @State private var forgetting = false
     @State private var changingID: String?
     @State private var requestID = UUID()
     @State private var failure: String?
@@ -100,6 +101,23 @@ struct DotsSettings: View {
                 }
             }
             .navigationTitle("Dots 设置")
+            .alert("清除 Dots 记忆？", isPresented: $forgetting) {
+                Button("取消",role:.cancel) {}
+                Button("清除记忆",role:.destructive) {
+                    guard let version = configuration?.profile.revision else { return }
+                    changingID = "forget"
+                    Task {
+                        defer { changingID = nil }
+                        do {
+                            try await api.saveDots("/dots/forget", ["revision":version])
+                            changingID = nil
+                            await reload()
+                        } catch { failure = error.localizedDescription }
+                    }
+                }
+            } message: {
+                Text("长期记忆、每日记忆和近期摘要将被删除。后续回复会使用新的 Codex 上下文。保留聊天记录、Codex 原线程、角色、偏好与定时任务。")
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -161,6 +179,10 @@ struct DotsSettings: View {
                 Text("定时任务")
             } footer: {
                 Text("任务由服务器按指定时区运行，结果会发到 Dots 对话中。")
+            }
+            Section {
+                Button("清除 Dots 记忆", role:.destructive) { forgetting = true }
+                    .disabled(running)
             }
         }
         .disabled(changingID != nil)

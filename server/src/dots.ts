@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CronExpressionParser } from 'cron-parser';
 import type { FastifyInstance } from 'fastify';
@@ -270,7 +270,24 @@ export class Dots {
     return p.status === 'pending' && Date.now() - p.created > 24 * 60 * 60 * 1000 ? 'expired' : p.status;
   }
 
-  routes(app: FastifyInstance) {
+  routes(app: FastifyInstance, resetThread: () => void = () => {}) {
+    app.post('/dots/forget', async req => {
+      const { revision } = fields(z.object({revision:z.number().int().nonnegative()}),req.body);
+      if(revision!==this.state.revision) fail(409,'记忆已变更，请刷新后重试');
+      if(this.running) fail(409,'请等待任务结束');
+      resetThread();
+      const draft=structuredClone(this.state);
+      draft.revision++;
+      draft.memory='';
+      draft.summaries=[];
+      draft.proposals=draft.proposals.filter(p=>!p.remember);
+      this.save(draft,true);
+      const dir=join(this.dir,'memory');
+      for(const f of readdirSync(dir)){
+        if(/^\d{4}-\d{2}-\d{2}\.md$/.test(f)) unlinkSync(join(dir,f));
+      }
+      return {ok:true};
+    });
     app.get('/dots', async () => {
       const {role, user, memory, timezone, tasks, revision} = this.state;
       return {role, user, memory, timezone, tasks, revision};

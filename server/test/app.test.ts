@@ -1,6 +1,6 @@
 import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,mkdir,realpath} from 'node:fs/promises';
+import {mkdtemp,rm,mkdir,realpath,readFile,writeFile,access} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -42,8 +42,26 @@ async function setup(t:TestContext){
  const get=(url:string)=>app.inject({url,headers});
  const post=(url:string,payload:object)=>app.inject({method:'POST',url,payload,headers});
  const send={id:randomUUID(),requestId:randomUUID(),text:'示例',projectId:'p',mode:'workspace-write'};
- return {get,post,app,headers,send,runs,turns,finish:()=>end()};
+ return {get,post,app,headers,send,runs,turns,project,finish:()=>end()};
 }
+test('failed uploads can retry, and deleting a chat preserves the referenced project files',async t=>{
+ const {post,send,turns,runs,project,finish}=await setup(t);
+ const file=join(project,'example.txt');
+ await writeFile(file,'source');
+ const photo={name:'image.jpg',data:Buffer.from('mock').toString('base64')};
+ const ref={name:'example.txt',path:'example.txt'};
+ const rejected=await post('/send',{...send,attachments:[photo,{name:'bad',path:'../test'}]});
+ assert.equal(rejected.statusCode,403);
+ const accepted=await post('/send',{...send,attachments:[photo,ref]});
+ assert.equal(accepted.statusCode,200);
+ assert.equal(await readFile(runs[0].images[0],'utf8'),'mock');
+ assert.match(runs[0].prompt,/example\.txt/);
+ finish();
+ await turns.active.get(send.id)?.completion;
+ assert.equal((await post('/chat',{id:send.id,delete:true})).statusCode,200);
+ assert.equal(await readFile(file,'utf8'),'source');
+ await assert.rejects(access(runs[0].images[0]));
+});
 test('authenticated streaming, disconnect, idempotence, resume and stop',async t=>{
  const {get,post,app,headers,send,runs,finish}=await setup(t);
  await assert.rejects(app.injectWS('/events'),/401/);
@@ -93,6 +111,11 @@ test('Dots memory confirmed in chat skips model, protected Dots deletion',async 
  assert.equal(runs.length,0);
  assert.equal((await post('/dots/confirm',{id,accept:true})).statusCode,200);
  assert.match((await get('/dots')).json().memory,/蓝色/);
+ const {revision}=(await get('/dots')).json();
+ assert.equal((await post('/dots/forget',{revision:revision-1})).statusCode,409);
+ assert.equal((await post('/dots/forget',{revision})).statusCode,200);
+ assert.equal((await get('/dots')).json().memory,'');
+ assert.equal((await get('/messages?id=dots')).json().messages.length,2);
  assert.equal((await post('/chat',{id:'dots',delete:true})).statusCode,400);
 });
 test('restart clears stale approval and page cursors do not duplicate rows',async t=>{

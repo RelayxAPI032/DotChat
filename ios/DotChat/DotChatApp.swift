@@ -53,6 +53,8 @@ private struct Home: View {
     @GestureState private var movement: CGFloat = 0
     @State private var panel: Panel?
     @State private var loggingOut = false
+    @State private var revoking = false
+    @State private var revokeFailed = false
     @AppStorage("appearance") private var appearance = "auto"
     private var unpaired: Bool { store.api.token.isEmpty }
     private var dots: Bool { store.current.id == "dots" }
@@ -84,11 +86,11 @@ private struct Home: View {
             }
             .simultaneousGesture(DragGesture(minimumDistance: 16)
                 .updating($movement) { v, drag, _ in
-                    if (open || v.startLocation.x < 32) && abs(v.translation.width) > abs(v.translation.height) * 1.5 {
+                    if (open ? v.startLocation.x >= width - 20 : v.startLocation.x < 32) && abs(v.translation.width) > abs(v.translation.height) * 1.5 {
                         drag = v.translation.width
                     }
                 }.onEnded { v in
-                    guard (open || v.startLocation.x < 32), abs(v.translation.width) > abs(v.translation.height)*1.5 else { return }
+                    guard (open ? v.startLocation.x >= width - 20 : v.startLocation.x < 32), abs(v.translation.width) > abs(v.translation.height)*1.5 else { return }
                     reveal((open ? width : 0) + v.predictedEndTranslation.width > width/2)
                 })
         }
@@ -159,7 +161,7 @@ private struct Home: View {
                 Picker("推理强度",selection:$store.current.effort) {
                     Text("默认").tag("")
                     ForEach(store.models.first(where:{$0.id == store.current.model})?.efforts ?? ["low","medium","high","xhigh"],id:\.self) {
-                        Text($0).tag($0)
+                        Text(["minimal":"最少","low":"低","medium":"中","high":"高","xhigh":"极高","none":"关闭"][$0] ?? $0).tag($0)
                     }
                 }
             }
@@ -189,7 +191,8 @@ private struct Home: View {
                         else {
                             LabeledContent("地址",value:store.api.url.host ?? "")
                             LabeledContent("状态",value:store.online ? "在线" : "连接中")
-                            Button("解除配对",role:.destructive) { loggingOut = true }
+                            if revoking { ProgressView("正在撤销设备授权") }
+                            else { Button("解除配对",role:.destructive) { loggingOut = true } }
                         }
                     }
                     Section { LabeledContent("DotChat",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0") }
@@ -206,17 +209,33 @@ private struct Home: View {
                     }
                 }
             }.navigationTitle(target == .settings ? "设置" : "项目")
-                .toolbar { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } }
+                .toolbar { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil}.disabled(revoking) } }
+                .interactiveDismissDisabled(revoking)
+                .alert("无法确认服务器已撤销授权",isPresented:$revokeFailed) {
+                    Button("仅清除本机数据",role:.destructive){ resetDevice() }
+                    Button("取消",role:.cancel){}
+                } message: { Text("请检查网络后重试。若仅清除本机数据，请在服务器上手动撤销此设备。") }
                 .confirmationDialog("解除设备配对并清除本机缓存？",isPresented:$loggingOut,titleVisibility:.visible) {
                     Button("解除配对",role:.destructive){
-                        let api = store.api
-                        Task { let _:Ack? = try? await api.post("/logout",[String:String]()) }
-                        API.clear()
-                        panel = nil
-                        connect(nil)
+                        revoking = true
+                        Task {
+                            defer { revoking = false }
+                            do {
+                                let result: Ack = try await store.api.post("/logout",[String:String]())
+                                if result.ok { resetDevice() } else { revokeFailed = true }
+                            } catch {
+                                if (error as? APIError)?.statusCode == 401 { resetDevice() }
+                                else { revokeFailed = true }
+                            }
+                        }
                     }
                 }
         }
+    }
+    private func resetDevice() {
+        API.clear()
+        panel = nil
+        connect(nil)
     }
     private func choose(_ id:String) {
         if dots {

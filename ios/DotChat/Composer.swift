@@ -263,8 +263,22 @@ private struct AttachmentImport: Sendable {
                       let source = CGImageSourceCreateWithData(data as CFData, nil),
                       let type = CGImageSourceGetType(source).map({ UTType($0 as String) }),
                       let ext = type?.preferredFilenameExtension else { throw Failure.read }
-                name = "照片-\(UUID().uuidString.prefix(8)).\(ext)"
-                bytes = data
+                let base = "照片-\(UUID().uuidString.prefix(8))"
+                if ["jpeg","jpg","png","webp","gif"].contains(ext.lowercased()) && data.count <= remaining {
+                    name = base + "." + ext
+                    bytes = data
+                } else {
+                    // Decode HEIC/RAW directly to a bounded thumbnail, preserving the orientation.
+                    let options: [CFString:Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 3072
+                    ]
+                    guard let image = CGImageSourceCreateThumbnailAtIndex(source,0,options as CFDictionary),
+                          let jpeg = UIImage(cgImage:image).jpegData(compressionQuality:0.9) else { throw Failure.read }
+                    name = base + ".jpg"
+                    bytes = jpeg
+                }
             case .capture(let image):
                 guard let data = image.jpegData(compressionQuality: 0.9) else { throw Failure.read }
                 name = "拍照-\(UUID().uuidString.prefix(8)).jpg"

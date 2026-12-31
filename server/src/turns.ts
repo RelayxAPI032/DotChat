@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile, stat, realpath } from 'node:fs/promises';
+import { mkdir, writeFile, stat, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { chat, message, Database, type Chat, type Message } from './database.js';
@@ -109,6 +109,11 @@ export class Turns {
       a.completion=this.execute(a,input,s.text);
       if(scheduled) return a.completion;
       void a.completion.catch(()=>{}); // terminal error is persisted for the client
+    }catch(error){
+      if(!this.closed && !this.db.owner(s.requestId) && s.attachments.some(a=>a.data!=null)){
+        await rm(join(this.dir,'uploads',s.id,s.requestId),{recursive:true,force:true});
+      }
+      throw error;
     }finally{ this.preparing.delete(s.id); }
   }
   header(c:Chat) {
