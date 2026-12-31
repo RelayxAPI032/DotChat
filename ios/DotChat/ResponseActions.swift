@@ -88,8 +88,8 @@ struct ResponseActions: View {
             } label: {
                 if reaction == 0 {
                     ZStack {
-                        Image(systemName:"hand.thumbsup").offset(x:-3.6,y:-3.3)
-                        Image(systemName:"hand.thumbsdown").offset(x:3.6,y:3.3)
+                        Image(systemName:"hand.thumbsup").offset(x:-4.5,y:-3.5)
+                        Image(systemName:"hand.thumbsdown").offset(x:4.5,y:3.5)
                     }.font(.system(size:11,weight:.medium)).frame(width:38,height:44).contentShape(Rectangle())
                 } else {
                     glyph(reaction == 1 ? "hand.thumbsup.fill" : "hand.thumbsdown.fill")
@@ -105,7 +105,7 @@ struct ResponseActions: View {
                     Button("在新聊天中创建分支对话",systemImage:"arrow.triangle.branch") {
                         branching = true
                         Task { await store.branch(at:message); branching = false }
-                    }.disabled(branching || !store.online)
+                    }.disabled(branching || !store.online || store.current.busy)
                 } header: {
                     Text(Date(timeIntervalSince1970: Double(message.created) / 1000),format:.dateTime.month().day().hour().minute())
                 }

@@ -33,21 +33,24 @@ private struct MessageHistory: View {
                 }
                 ForEach(store.messages) { message in
                     TranscriptRow(store:store,message:message,isLast:message.id == store.messages.last?.id)
+                        .frame(maxWidth:.infinity,alignment:.topLeading)
+                        .padding(.horizontal,17)
                         .id(message.id)
                 }
                 if store.current.busy && store.messages.last?.role != "assistant" {
                     ReplyProgress(dot:store.current.id == "dots")
                         .frame(maxWidth:.infinity,alignment:.leading)
+                        .padding(.horizontal,17)
                 }
             }
-            .frame(maxWidth:.infinity,alignment:.topLeading)
             .scrollTargetLayout()
-            .padding(.horizontal,17)
-            .padding(.top,14).padding(.bottom,12)
+            .frame(maxWidth:.infinity,alignment:.topLeading)
         }
+        .contentMargins(.top,14,for:.scrollContent)
+        .contentMargins(.bottom,12,for:.scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize,axes:.vertical)
-        .defaultScrollAnchor(.bottom,for:.initialOffset)
+        .defaultScrollAnchor(.top,for:.initialOffset)
         .defaultScrollAnchor(.top,for:.alignment)
         .defaultScrollAnchor(.top,for:.sizeChanges)
         .scrollPosition($position)
@@ -60,8 +63,7 @@ private struct MessageHistory: View {
             nearBottom = latest.near
             contentOverflows = latest.overflows
             if !latest.overflows { browsingHistory = false }
-            if !browsingHistory && latest.overflows && !latest.near &&
-                (latest.height > old.height || !old.overflows) {
+            if !browsingHistory && latest.overflows && (latest.height > old.height || !old.overflows) {
                 position.scrollTo(edge:.bottom)
             }
         }
@@ -130,6 +132,7 @@ private struct TranscriptRow: View {
     let isLast: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
     @State private var replaceDraft = false
     @State private var pendingText = ""
     @State private var sendImmediately = false
@@ -178,10 +181,10 @@ private struct TranscriptRow: View {
                     .lineSpacing(2)
             }
         }
-        .foregroundStyle(dot ? Color.white : Color(uiColor:.link))
+        .foregroundStyle(dot ? Color.white : (scheme == .dark ? Color(red:0.72,green:0.83,blue:1) : Color(red:0.13,green:0.27,blue:0.66)))
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(dot ? Color(red:0,green:0.61,blue:0.94) : Color.blue.opacity(0.085),in:RoundedRectangle(cornerRadius:21,style:.continuous))
+        .background(dot ? Color(red:0,green:0.61,blue:0.94) : Color.indigo.opacity(scheme == .dark ? 0.31 : 0.09),in:RoundedRectangle(cornerRadius:21,style:.continuous))
         .overlay {
             if contrast == .increased {
                 RoundedRectangle(cornerRadius: 20).stroke(.secondary)

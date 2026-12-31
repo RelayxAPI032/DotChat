@@ -7,6 +7,7 @@ All timestamps are integer milliseconds. All ids strings. Swift records in ios/D
 - GET /messages?id=chatId&before=optionalMessageId -> {messages:[Message],more:Bool,seq:Int} ascending, latest 50.
 - POST /send {id:chatId,requestId:UUID,text,model,effort,mode,projectId,attachments:[{name,path?,data?}]} -> Ack. Client generates chat UUID on first send. Empty projectId uses isolated chat directory. mode read-only or workspace-write. Attachments use project-relative path or base64 data, max 12 MiB combined. Request ID doubles as user message ID.
 - POST /chat {id,title?,pinned?,archived?,delete?,projectId?} -> Ack. POST /stop {id} -> Ack. POST /approve {id,approvalId,allow:Bool} -> Ack.
+- POST /branch {id,messageId} -> new read-only Chat. Copies up to 50 entries through the selected assistant reply as text. Starts a fresh Codex thread on the next send, without files, tools or approvals. Messages may include an optional model string.
 - GET /search?q= -> [Chat]. GET /history -> [{id,title,projectId}]. POST /import {id} -> Chat.
 - WSS /events gives full JSON frames {seq:Int,type,chatId?,message?,messageId?,text?,chat?}. type ready means refresh /state and latest messages. chat replaces header, delete removes chat, message upserts full record, delta appends text for messageId. Ignore frames <= snapshot seq. HTTP snapshot on reconnect.
 - GET /files and /file with projectId,path for listing or download. POST /file with projectId,path,action and optional data,destination,overwrite,expectedModified.

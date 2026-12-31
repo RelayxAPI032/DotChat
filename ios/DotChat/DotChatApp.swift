@@ -277,8 +277,8 @@ private struct Home: View {
         ToolbarItem(placement:.topBarLeading) {
             Button { reveal(true) } label: {
                 VStack(alignment:.leading,spacing:5) {
-                    Capsule().frame(width:18,height:2)
-                    Capsule().frame(width:11,height:2)
+                    Capsule().fill(Color(uiColor:.label)).frame(width:18,height:2.2)
+                    Capsule().fill(Color(uiColor:.label)).frame(width:11,height:2.2)
                 }.foregroundStyle(Color.primary).frame(width:22,height:22)
             }.accessibilityLabel("侧边栏")
         }
