@@ -38,7 +38,7 @@ struct Composer: View {
                     }
                     HStack(alignment: .bottom, spacing: 2) {
                         addMenu
-                        TextField(store.current.id == "dots" ? "给 Dots 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
+                        TextField(store.current.id == "dots" ? "给 Dot 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
                             .focused(focus)
                             .textFieldStyle(.plain)
                             .font(.body)
@@ -52,7 +52,7 @@ struct Composer: View {
                                 .frame(minWidth:44,minHeight:44)
                                 .disabled(!store.online || store.steering || pending != nil)
                         }
-                        if dictation.phase != .idle || (!store.current.busy && store.draft.isEmpty && store.attachments.isEmpty) {
+                        if dictation.phase != .idle || (!store.presentingReply && store.draft.isEmpty && store.attachments.isEmpty) {
                             voiceControls
                         } else { action }
                     }
@@ -60,8 +60,12 @@ struct Composer: View {
                 .padding(3)
                 .glassEffect(.regular, in: .rect(cornerRadius: 25))
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 6)
+        .padding(.horizontal, focus.wrappedValue ? 12 : 18)
+        .padding(.vertical, 5)
+        .onChange(of:store.requestedPhotos) {
+            if available > 0 && pending == nil { pickingPhotos = true }
+            else { store.error = "请先完成当前附件导入，或移除部分附件。" }
+        }
         .photosPicker(isPresented: $pickingPhotos, selection: $photos,
                       maxSelectionCount: max(1, available), selectionBehavior: .ordered,
                       matching: .images, preferredItemEncoding: .compatible)
@@ -117,10 +121,14 @@ struct Composer: View {
                 Button("照片", systemImage: "photo.on.rectangle") { pickingPhotos = true }
                 Button("拍照", systemImage: "camera") { Task { await openCamera() } }
                 Button("选择文件", systemImage: "doc") { pickingFiles = true }
-                Button("服务器文件", systemImage: "server.rack", action: showFiles)
+                if store.current.id != "dots" {
+                    Button("服务器文件", systemImage: "server.rack", action: showFiles)
+                }
             }
             .disabled(available <= 0 || pending != nil)
-            Button("选择项目", systemImage: "folder", action: showProjects)
+            if store.current.id != "dots" {
+                Button("选择项目", systemImage: "folder", action: showProjects)
+            }
         } label: {
             Label("添加附件或选择项目", systemImage: "plus")
                 .labelStyle(.iconOnly)
@@ -157,23 +165,25 @@ struct Composer: View {
     }
 
     private var action: some View {
-        let busy = store.current.busy
+        let busy = store.presentingReply
         return Button {
-            if store.current.busy {
+            if busy {
                 store.stop()
             } else if store.api.token.isEmpty {
                 requestPairing?()
             } else {
+                focus.wrappedValue = false
                 store.send()
             }
         } label: {
             Image(systemName: busy ? "stop.circle.fill" : "arrow.up.circle.fill")
+                .contentTransition(.symbolEffect(.replace))
                 .font(.largeTitle)
                 .foregroundStyle(.blue)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressFeedback())
         .accessibilityLabel(busy ? "停止生成" : "发送消息")
         .disabled(!busy && !canSend)
     }

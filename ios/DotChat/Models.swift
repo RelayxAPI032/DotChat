@@ -6,7 +6,20 @@ struct Project: Codable, Identifiable, Hashable, Sendable {
     var writable: Bool
 }
 struct Ack: Codable, Sendable { var ok: Bool }
-struct ModelOption: Codable, Identifiable, Sendable { var id: String; var efforts: [String] }
+struct ModelOption: Codable, Identifiable, Sendable {
+    var id: String
+    var efforts: [String]
+    var isDefault: Bool?
+    var defaultEffort: String?
+    var displayName: String?
+
+    var name: String { displayName.flatMap { $0.isEmpty ? nil : $0 } ?? id }
+    static func label(_ id: String) -> String {
+        ["none":"关闭", "minimal":"最低", "low":"低", "medium":"中", "high":"高",
+         "xhigh":"极高", "max":"最大", "ultra":"超高", "persistent":"持续",
+         "continuous":"持续", "sustained":"持续", "auto":"自动"][id.lowercased()] ?? id
+    }
+}
 struct Chat: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var title: String
@@ -31,6 +44,7 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
     var proposal: String?
     var approvals: [Approval] = []
     var files: [String] = []
+    var model: String?
 }
 struct Approval: Codable, Identifiable, Equatable, Sendable { var id: String; var text: String }
 struct Attachment: Codable, Hashable, Sendable {

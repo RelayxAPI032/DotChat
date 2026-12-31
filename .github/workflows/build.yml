@@ -123,7 +123,7 @@ jobs:
             sleep 3
             xcrun simctl io "$device" screenshot "build/Screenshots/chat-$mode.png"
           done
-          for screen in Sidebar Pair Dots Settings; do
+          for screen in Sidebar Pair Dots Settings Waiting; do
             xcrun simctl ui "$device" appearance light
             xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
             sleep 4

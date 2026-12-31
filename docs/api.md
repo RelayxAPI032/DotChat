@@ -1,7 +1,9 @@
 # DotChat API
 HTTPS JSON. Authorization Bearer device token except GET /health, POST /pair {code} -> {token}. POST /logout returns Ack {ok:true}. Errors include message.
 All timestamps are integer milliseconds. All ids strings. Swift records in ios/DotChat/Models.swift mirror these objects.
-- GET /state -> {projects:[Project],chats:[Chat]} includes fixed id "dots". GET /models -> [ModelOption].
+- GET /state -> {projects:[Project],chats:[Chat]} includes fixed id "dots".
+- GET /models -> [{id:string,efforts:string[],isDefault?:boolean,defaultEffort?:string,displayName?:string}]. Only the first two fields are required. Preserve all effort IDs as returned, in catalog order. An empty list means the server has no advertised levels for this model. Use the empty string to let Codex inherit an unspecified model or effort. Send IDs, never display labels. Codex reads the provider and any model_catalog_json itself. The server reads only the model defaults from config/read and the public picker fields of model/list.
+- DOTCHAT_MODELS optionally limits the picker to comma-separated model IDs in the configured order. If a relay model lacks catalog metadata, set DOTCHAT_MODEL_EFFORTS='{"relay-a":["low","high"],"relay-b":["medium"]}' in the service environment, using only levels the relay actually supports. These arrays are fallback values only. They never extend a nonempty catalog list or expand the allowlist. Restart after changing environment variables.
 - GET /messages?id=chatId&before=optionalMessageId -> {messages:[Message],more:Bool,seq:Int} ascending, latest 50.
 - POST /send {id:chatId,requestId:UUID,text,model,effort,mode,projectId,attachments:[{name,path?,data?}]} -> Ack. Client generates chat UUID on first send. Empty projectId uses isolated chat directory. mode read-only or workspace-write. Attachments use project-relative path or base64 data, max 12 MiB combined. Request ID doubles as user message ID.
 - POST /chat {id,title?,pinned?,archived?,delete?,projectId?} -> Ack. POST /stop {id} -> Ack. POST /approve {id,approvalId,allow:Bool} -> Ack.

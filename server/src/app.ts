@@ -10,8 +10,10 @@ import {Database,chat,message} from './database.js';
 import {fileRoutes,type Project} from './files.js';
 import {Turns,idSchema,fail} from './turns.js';
 import type {CodexEngine} from './types.js';
+import {effortFallback,picker} from './models.js';
 
 export async function createApp(dataDir:string,engine:CodexEngine,config:unknown=[],models:string[]=[]){
+  const fallback = effortFallback(process.env.DOTCHAT_MODEL_EFFORTS);
   mkdirSync(dataDir,{recursive:true,mode:0o700});
   const dir=realpathSync(dataDir);
   const roots=new Set([dir]), ids=new Set<string>();
@@ -60,7 +62,13 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   const ok={ok:true};
   app.get('/health',async()=>ok);
   app.get('/state',async()=>({projects:projects.map(({id,name,writable})=>({id,name,writable})),chats:db.list(),seq}));
-  app.get('/models',async()=>models.length?models.map(id=>({id,efforts:['low','medium','high','xhigh']})):engine.models());
+  app.get('/models',async()=>{
+    const catalog = await engine.models().catch(error=>{
+      if(!models.length && !fallback.size)throw error;
+      return [];
+    });
+    return picker(catalog,models,fallback);
+  });
   app.get('/search',async req=>db.list(z.object({q:z.string().max(150)}).parse(req.query).q));
   app.get('/messages',async req=>{
     const {id,before}=z.object({id:idSchema,before:z.string().optional()}).parse(req.query);
@@ -68,6 +76,26 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     return {...db.page(id,before),seq};
   });
   app.post('/send',async req=>{await turns.submit(req.body);return ok});
+  app.post('/branch',async req=>{
+    const {id,messageId}=z.object({id:idSchema,messageId:z.string().min(1).max(128)}).parse(req.body);
+    const source=db.get(id)??fail(404,'找不到原对话');
+    const history=db.through(id,messageId);
+    const last=history.at(-1);
+    if(!last||last.role!=='assistant'||!last.text)fail(400,'请选择包含文字的回复');
+    if(turns.busy(id))fail(409,'请在本轮结束后创建分支');
+    const next={...chat(randomUUID(),('分支 · '+source.title).slice(0,120)),projectId:source.projectId,
+      model:source.model,effort:source.effort};
+    if(next.projectId)turns.project(next.projectId);
+    db.transaction(()=>{
+      db.save(next);
+      for(const entry of history){
+        if(!entry.text)continue;
+        db.put(next.id,{...message(entry.role,entry.text),created:entry.created,model:entry.model});
+      }
+    });
+    push({type:'chat',chatId:next.id,chat:next});
+    return next;
+  });
   app.post('/steer',async req=>{
     const {id,text,messageId}=z.object({id:idSchema,text:z.string().trim().min(1).max(4000),messageId:z.uuid()}).parse(req.body);
     const active=turns.active.get(id);

@@ -9,7 +9,7 @@ export interface Chat {
 }
 export interface Message {
   id:string; role:string; text:string; created:number; tools:string[]; diff:string; usage:string;
-  proposal?:string; approvals:{id:string;text:string}[]; files:string[];
+  proposal?:string; model?:string; approvals:{id:string;text:string}[]; files:string[];
 }
 export function chat(id:string, title:string):Chat {
   return {id,title,projectId:'',pinned:false,archived:false,updated:Date.now(),status:'idle',mode:'read-only',model:'',effort:''};
@@ -70,6 +70,11 @@ export class Database {
   claim(request:string,id:string) { this.db.prepare('INSERT INTO requests VALUES(?,?)').run(request,id); }
   put(id:string,m:Message) {
     this.db.prepare('INSERT INTO messages(id,chat,content) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET content=excluded.content WHERE chat=excluded.chat').run(m.id,id,JSON.stringify(m));
+  }
+  through(id:string, last?:string): Message[] {
+    const rows=this.db.prepare('SELECT content FROM messages WHERE chat=? AND seq <= CASE WHEN ? IS NULL THEN 9223372036854775807 ELSE (SELECT seq FROM messages WHERE chat=? AND id=?) END ORDER BY seq DESC LIMIT 50')
+      .all(id,last??null,id,last??null);
+    return rows.reverse().map(row=>JSON.parse(String(row.content)) as Message);
   }
   page(id:string,before?:string) {
     const rows=this.db.prepare('SELECT content FROM messages WHERE chat=? AND seq < COALESCE((SELECT seq FROM messages WHERE chat=? AND id=?),9223372036854775807) ORDER BY seq DESC LIMIT 51').all(id,id,before??'');

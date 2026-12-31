@@ -1,7 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
-import type { CodexEngine, EngineEvent, RunInput } from './types.js'
+import type { CodexEngine, EngineEvent, RunInput, ModelOption } from './types.js'
+import { modelCatalog } from './models.js'
 
 type Obj = Record<string, unknown>
 type RpcId = string | number
@@ -398,33 +399,48 @@ export class Codex implements CodexEngine {
     run.approve(approvalId, allow)
   }
 
-  private async list(method: string, params: Obj): Promise<Obj[]> {
+  private async list(rpc: Connection, method: string, params: Obj): Promise<Obj[]> {
+    const result: Obj[] = []
+    let cursor: string | undefined
+    const seen = new Set<string>()
+    do {
+      const page: Obj = await rpc.call(method, { limit: 100, cursor, ...params })
+      result.push(...rows(page.data))
+      cursor = str(page.nextCursor)
+      if (!cursor || seen.has(cursor)) break
+      seen.add(cursor)
+    } while (seen.size < 10)
+    return result
+  }
+
+  async models(): Promise<ModelOption[]> {
     return this.using(async rpc => {
       await rpc.initialize()
-      const result: Obj[] = []
-      let cursor: string | undefined
-      const seen = new Set<string>()
-      do {
-        const page: Obj = await rpc.call(method, { limit: 100, cursor, ...params })
-        result.push(...rows(page.data))
-        cursor = str(page.nextCursor)
-        if (!cursor || seen.has(cursor)) break
-        seen.add(cursor)
-      } while (seen.size < 10)
-      return result
+      // Do not expose the configuration object, provider name or layer metadata.
+      // Older app-servers may only support model/list.
+      const config = await rpc.call('config/read', { includeLayers: false, excludeOrigins: true })
+        .then(result => obj(result.config), () => ({} as Obj))
+      const provider = str(config.model_provider)
+      const params: Obj = { includeHidden: false }
+      const read = (options: Obj) => this.list(rpc, 'model/list', options)
+      let data: Obj[]
+      try {
+        data = provider
+          ? await read({ ...params, modelProvider: provider }).catch(() => read(params))
+          : await read(params)
+      } catch (error) {
+        if (!str(config.model)) throw error
+        data = []
+      }
+      return modelCatalog(data, str(config.model), str(config.model_reasoning_effort))
     })
   }
 
-  async models(): Promise<{id:string, efforts:string[]}[]> {
-    const data = await this.list('model/list', { includeHidden: false })
-    return data.filter(model => !model.hidden && (str(model.model) || str(model.id))).map(model => ({
-      id: str(model.model) || str(model.id),
-      efforts: rows(model.supportedReasoningEfforts).map(e => str(e.reasoningEffort)).filter(Boolean),
-    }))
-  }
-
   async history(): Promise<{id:string, title:string, cwd:string}[]> {
-    const data = await this.list('thread/list', { sortKey: 'updated_at', archived: false })
+    const data = await this.using(async rpc => {
+      await rpc.initialize()
+      return this.list(rpc, 'thread/list', { sortKey: 'updated_at', archived: false })
+    })
     return data.filter(t => str(t.cwd) && str(t.id) && obj(t.status).type !== 'active').map(t => ({
       id: str(t.id), title: clipped(str(t.name) || str(t.preview) || 'Codex 对话', 100), cwd: str(t.cwd),
     }))

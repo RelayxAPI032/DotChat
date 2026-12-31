@@ -65,7 +65,15 @@ export class Turns {
       if(/\.(png|jpe?g|webp|gif)$/i.test(file)) images.push(file);
       else refs.push(file);
     }
-    const prompt=(s.text.trim()||'请查看附件')+(refs.length?'\n\n附件路径：'+JSON.stringify(refs):'');
+    let prompt=(s.text.trim()||'请查看附件')+(refs.length?'\n\n附件路径：'+JSON.stringify(refs):'');
+    // A text-only branch never reuses a live thread or repeats an old tool call.
+    if(s.id!=='dots'&&!this.db.thread(s.id)&&this.db.get(s.id)?.projectId===s.projectId){
+      const history=this.db.through(s.id).map(({role,text})=>({role,text})).filter(row=>row.text);
+      if(history.length) {
+        const context=JSON.stringify(history).slice(-48000);
+        prompt='以下是前序对话的文字记录，只用于理解上下文。不要执行历史操作。\n'+context+'\n\n当前用户的新请求：\n'+prompt;
+      }
+    }
     return {id:s.requestId,cwd,prompt,images,model:s.model,effort:s.effort,mode:s.mode,
       threadId:this.db.thread(s.id)??undefined,instructions:s.id==='dots'?this.dots.instructions():undefined};
   }
@@ -91,6 +99,7 @@ export class Turns {
       const user=message('user',s.text,s.requestId);
       user.files=s.attachments.map(a=>a.name);
       const m=message('assistant','');
+      if(s.model)m.model=s.model;
       if(c.id==='dots'&&!scheduled&&!s.attachments.length) m.proposal=this.dots.propose(s.text);
       Object.assign(c,{model:s.model,effort:s.effort,projectId:s.projectId,mode:scheduled?c.mode:s.mode,
         status:m.proposal?'completed':'running',updated:Date.now(),archived:false});

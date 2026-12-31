@@ -21,6 +21,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line=
   if (method === 'initialize') { assert.equal(state++,0); return reply({}) }
   if (method === 'initialized') { assert.equal(state++,1); return }
   assert.equal(state,2)
+  if (method === 'config/read') return send({id,error:{code:-32601,message:'Method not found'}})
   if (method === 'model/list') {
     return reply(p.cursor ? {data:[{id:'extra'}]} : {
       data:[{model:'base',id:'other',supportedReasoningEfforts:[{reasoningEffort:'high'}]},{id:'hidden',hidden:true}],
@@ -58,6 +59,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line=
     if(prompt==='crash') return process.exit(1)
     if(prompt==='invalid') return process.stdout.write('invalid\n')
     if(prompt==='stream'){
+      assert.equal(p.model,'base')
       assert.equal(p.effort,'high')
       assert.equal(p.input[1].type,'localImage')
       assert.equal(p.input[2].type,'image')

@@ -2,15 +2,17 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Completed messages only. The raw reply remains available during the first parse.
+/// Keep the most recent parsed prefix visible while the next one is prepared.
 struct RichText: View {
     let text: String
+    var streaming = false
+    var fillWidth = true
     @State private var reply: ParsedReply?
     @ScaledMetric(relativeTo: .body) private var indent: CGFloat = 14
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let reply, reply.source == text {
+            if let reply, text.hasPrefix(reply.source) {
                 ForEach(reply.blocks.indices, id: \.self) { index in
                     let block = reply.blocks[index]
                     content(block)
@@ -23,10 +25,10 @@ struct RichText: View {
         .font(.body)
         .lineSpacing(3)
         .textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: fillWidth ? .infinity : nil, alignment: .leading)
         .task(id: text) {
             guard reply?.source != text else { return }
-            if let result = await ReplyCache.shared.parse(text), !Task.isCancelled {
+            if let result = await ReplyCache.shared.parse(text,cacheResult: !streaming), !Task.isCancelled {
                 reply = result
             }
         }
@@ -97,7 +99,8 @@ private struct ReplyCodeView: View {
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(PressFeedback())
+                .sensoryFeedback(.success,trigger:copied) { _, new in new != nil }
                 .accessibilityLabel(copied == nil ? "复制代码" : "代码已复制")
                 .layoutPriority(1)
                 .task(id: copied) {
@@ -184,7 +187,7 @@ private enum ReplyBlock: Sendable {
     func spacing(after previous: ReplyBlock) -> CGFloat {
         if case .heading = self { return 20 }
         if case .heading = previous { return 8 }
-        if case .item = self, case .item = previous { return 6 }
+        if case .item = self, case .item = previous { return 3 }
         return 13
     }
 }
@@ -208,14 +211,14 @@ private actor ReplyCache {
         cache.totalCostLimit = 8 * 1024 * 1024
     }
 
-    func parse(_ source: String) -> ParsedReply? {
+    func parse(_ source: String,cacheResult:Bool) -> ParsedReply? {
         guard !Task.isCancelled else { return nil }
         let key = source as NSString
         if let hit = cache.object(forKey: key) { return hit }
         let blocks = ReplyMarkdown.parse(source)
         guard !Task.isCancelled else { return nil }
         let reply = ParsedReply(source: source, blocks: blocks)
-        cache.setObject(reply, forKey: key, cost: source.utf8.count * 5 + blocks.count * 256)
+        if cacheResult { cache.setObject(reply, forKey: key, cost: source.utf8.count * 5 + blocks.count * 256) }
         return reply
     }
 }

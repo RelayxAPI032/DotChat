@@ -48,7 +48,7 @@ import SwiftUI
 }
 
 enum Panel: String, Identifiable {
-    case pair, settings, files, dots, projects, history
+    case pair, settings, files, dots, projects, history, images
     var id: String { rawValue }
 }
 
@@ -87,6 +87,7 @@ private struct Home: View {
     private func show(_ target: Panel) {
         reveal(false)
         if target == .settings { chooseTab(.account); return }
+        if target == .images { store.requestedPhotos += 1; return }
         panel = unpaired ? .pair : target
     }
     private enum Destination: Int, Hashable { case chats, assistant, account }
@@ -127,7 +128,7 @@ private struct Home: View {
                     Tab("聊天",systemImage:"bubble.left.and.bubble.right",value:Destination.chats) {
                         conversation(false)
                     }
-                    Tab("Dots",systemImage:"circle.hexagongrid",value:Destination.assistant) {
+                    Tab("Dot",systemImage:"circle.hexagongrid",value:Destination.assistant) {
                         conversation(true)
                     }
                     Tab("我的",systemImage:"person.crop.circle",value:Destination.account) {
@@ -178,6 +179,7 @@ private struct Home: View {
             if id == "dots" && tab == .chats { tab = .assistant }
             if id != "dots" && tab == .assistant { tab = .chats }
         }
+        .onChange(of:store.requestedInput) { editing = true }
         .onChange(of:open) { _,value in if value { editing = false } }
         .sheet(item:$panel) { target in
             switch target {
@@ -188,6 +190,7 @@ private struct Home: View {
             case .dots: DotsSettings(api:store.api)
             case .history: ImportList(store:store)
             case .settings, .projects: options(target)
+            case .images: EmptyView()
             }
         }
         #if DEBUG && targetEnvironment(simulator)
@@ -202,7 +205,17 @@ private struct Home: View {
                 open = true
             }
             if CommandLine.arguments.contains("-previewPair") { panel = .pair }
-            if CommandLine.arguments.contains("-previewDots") { chooseTab(.assistant) }
+            if CommandLine.arguments.contains("-previewDots") {
+                chooseTab(.assistant)
+                store.messages = [
+                    Message(id:"dotUser",role:"user",text:"一起整理一下这周的计划吧。",created:0),
+                    Message(id:"dotReply",role:"assistant",text:"好，先从最重要的事情开始。\n\n把三件最想完成的事发给我，我会帮你排出顺序，给周末留点空闲。",created:1)
+                ]
+            }
+            if CommandLine.arguments.contains("-previewWaiting") {
+                store.current.status = "running"
+                store.messages = [Message(id:"pending",role:"user",text:"你好",created:0)]
+            }
             if CommandLine.arguments.contains("-previewSettings") { chooseTab(.account) }
         }
         #endif
@@ -224,7 +237,7 @@ private struct Home: View {
             .safeAreaInset(edge:.bottom,spacing:0) {
                 if assistant == dots {
                     VStack(alignment:.leading,spacing:6) {
-                        if store.messages.isEmpty && store.draft.isEmpty && store.attachments.isEmpty && !store.current.busy && !editing && verticalSize != .compact {
+                        if store.messages.isEmpty && store.draft.isEmpty && store.attachments.isEmpty && !store.current.busy && verticalSize != .compact {
                             suggestions(assistant)
                         }
                         Composer(store:store,showFiles:{show(.files)},showProjects:{show(.projects)},requestPairing:{show(.pair)},focus:$editing)
@@ -232,35 +245,78 @@ private struct Home: View {
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement:.topBarLeading) {
-                    Button { reveal(true) } label: {
-                        VStack(alignment:.leading,spacing:6) {
-                            Capsule().frame(width:18,height:2)
-                            Capsule().frame(width:11,height:2)
-                        }.frame(width:22,height:22)
-                    }.accessibilityLabel("侧边栏")
-                }
-                ToolbarItem(placement:.principal) {
-                    if unpaired {
-                        Text(assistant ? "Dots" : "Codex").font(.headline)
-                    } else {
-                        Menu { modelControls } label: {
-                            HStack(spacing:5) {
-                                if !store.online { Image(systemName:"wifi.slash").font(.caption) }
-                                Text(assistant ? "Dots" : store.current.model.isEmpty ? "Codex" : store.current.model)
-                                    .lineLimit(1).truncationMode(.middle)
-                                Image(systemName:"chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
-                            }.font(.headline)
-                        }.tint(.primary)
-                    }
-                }
-                ToolbarItem(placement:.topBarTrailing) {
-                    if assistant { Button("Dots 设置",systemImage:"ellipsis") { show(.dots) }.labelStyle(.iconOnly) }
-                    else { Button("新对话",systemImage:"square.and.pencil") { store.newChat() }.labelStyle(.iconOnly) }
+            .toolbar { conversationToolbar(assistant) }
+        }
+    }
+
+    private var hasConversation: Bool {
+        !store.messages.isEmpty || store.current.updated > 0 || store.current.busy
+    }
+
+    @ToolbarContentBuilder private func conversationToolbar(_ assistant: Bool) -> some ToolbarContent {
+        ToolbarItem(placement:.topBarLeading) {
+            Button { reveal(true) } label: {
+                VStack(alignment:.leading,spacing:5) {
+                    Capsule().frame(width:18,height:2)
+                    Capsule().frame(width:11,height:2)
+                }.foregroundStyle(Color.primary).frame(width:22,height:22)
+            }.accessibilityLabel("侧边栏")
+        }
+        if assistant {
+            ToolbarItem(placement:.principal) {
+                Text("Dot").font(.headline)
+            }
+            ToolbarItemGroup(placement:.topBarTrailing) {
+                Menu { modelControls } label: {
+                    Image(systemName:"cpu")
+                }.accessibilityLabel("选择 Dot 模型与推理强度")
+                Button("Dot 设置",systemImage:"ellipsis") { show(.dots) }.labelStyle(.iconOnly)
+            }
+        } else {
+            ToolbarSpacer(.fixed, placement:.topBarLeading)
+            ToolbarItem(placement:.topBarLeading) {
+                Menu { modelControls } label: {
+                    HStack(spacing:4) {
+                        if !unpaired && !store.online { Image(systemName:"wifi.slash").font(.caption) }
+                        Text(store.activeModel?.name ?? (store.current.model.isEmpty ? "Codex" : store.current.model))
+                            .font(.headline).lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth:147).fixedSize(horizontal:false,vertical:true)
+                        Image(systemName:"chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                    }.foregroundStyle(Color.primary)
+                }.accessibilityLabel("选择模型与推理强度")
+            }
+            ToolbarItemGroup(placement:.topBarTrailing) {
+                if hasConversation {
+                    Button("新对话",systemImage:"square.and.pencil") { composeNew() }.labelStyle(.iconOnly)
+                    Menu {
+                        Button("新对话",systemImage:"square.and.pencil") { composeNew() }
+                        Button("选择项目",systemImage:"folder") { show(.projects) }
+                        if store.current.updated > 0 {
+                            Button(store.current.pinned ? "取消置顶" : "置顶",systemImage:"pin") {
+                                var updated = store.current
+                                updated.pinned.toggle()
+                                store.edit(updated)
+                            }.disabled(store.current.busy)
+                            Button(store.current.archived ? "取消归档" : "归档",systemImage:"archivebox") {
+                                var updated = store.current
+                                updated.archived.toggle()
+                                store.edit(updated)
+                            }.disabled(store.current.busy)
+                        }
+                    } label: { Image(systemName:"ellipsis") }.accessibilityLabel("对话选项")
+                } else {
+                    Button("开始聊天",systemImage:"bubble.left") { editing = true }.labelStyle(.iconOnly)
                 }
             }
         }
+    }
+
+    private func composeNew() {
+        withAnimation(reduced ? nil : .snappy(duration:0.28)) {
+            store.newChat()
+            reveal(false)
+        }
+        editing = true
     }
 
     private func suggestions(_ assistant:Bool) -> some View {
@@ -290,25 +346,34 @@ private struct Home: View {
         if unpaired {
             Button("连接服务器",systemImage:"qrcode.viewfinder") { show(.pair) }
         } else {
-            Picker("模型",selection:$store.current.model) {
+            Picker("模型",selection:Binding(get:{store.current.model},set:{store.changeModel($0)})) {
                 Text("服务器默认").tag("")
-                ForEach(store.models) { model in Text(model.id).tag(model.id) }
-            }.onChange(of:store.current.model) { store.current.effort = "" }
+                ForEach(store.models) { model in Text(model.name).tag(model.id) }
+                if !store.current.model.isEmpty && store.activeModel == nil {
+                    Text(store.current.model).tag(store.current.model)
+                }
+            }
             Menu("推理强度") {
+                let model = store.activeModel
+                let levels = model?.efforts ?? []
                 Picker("推理强度",selection:$store.current.effort) {
-                    Text("默认").tag("")
-                    ForEach(store.models.first(where:{$0.id == store.current.model})?.efforts ?? ["low","medium","high","xhigh"],id:\.self) {
-                        Text(["minimal":"最少","low":"低","medium":"中","high":"高","xhigh":"极高","none":"关闭"][$0] ?? $0).tag($0)
+                    Text(model?.defaultEffort.map { "默认 · " + ModelOption.label($0) } ?? "默认").tag("")
+                    ForEach(levels,id:\.self) { Text(ModelOption.label($0)).tag($0) }
+                }
+                if levels.isEmpty { Text("服务器未提供此模型的强度列表") }
+            }
+            if !dots {
+                if store.projects.contains(where:{ $0.id == store.current.projectId && $0.writable }) {
+                    Picker("项目权限",selection:$store.current.mode) {
+                        Text("只读").tag("read-only")
+                        Text("项目读写").tag("workspace-write")
                     }
                 }
+                Button("选择项目",systemImage:"folder") { show(.projects) }
             }
-            if store.projects.contains(where:{ $0.id == store.current.projectId && $0.writable }) {
-                Picker("项目权限",selection:$store.current.mode) {
-                    Text("只读").tag("read-only")
-                    Text("项目读写").tag("workspace-write")
-                }
-            }
-            Button("选择项目",systemImage:"folder") { show(.projects) }
+            Button(store.fetchingModels ? "正在获取模型…" : store.catalogUnavailable ? "重新获取模型" : "刷新模型",
+                   systemImage:"arrow.clockwise") { store.reloadModels() }
+                .disabled(store.fetchingModels || !store.online)
         }
     }
 

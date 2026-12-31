@@ -1,4 +1,7 @@
 export type Mode = 'read-only' | 'workspace-write';
+export interface ModelOption {
+ id:string; efforts:string[]; isDefault?:boolean; defaultEffort?:string; displayName?:string;
+}
 export interface RunInput {
  id:string; threadId?:string; cwd:string; mode:Mode; model?:string; effort?:string;
  prompt:string; images:string[]; instructions?:string;
@@ -13,7 +16,7 @@ export interface CodexEngine {
  interrupt(id:string):Promise<void>;
  steer(id:string,text:string):Promise<void>;
  approve(id:string, approvalId:string, allow:boolean):Promise<void>;
- models():Promise<{id:string;efforts:string[]}[]>;
+ models():Promise<ModelOption[]>;
  history():Promise<{id:string;title:string;cwd:string}[]>;
  read(threadId:string):Promise<{role:string;text:string}[]>;
  close():void;

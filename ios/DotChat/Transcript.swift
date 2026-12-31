@@ -3,111 +3,124 @@ import UIKit
 
 struct Transcript: View {
     let store: Store
-
+    @State private var speech = ReadAloud()
     var body: some View {
-        if store.messages.isEmpty && !store.current.busy {
-            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            MessageHistory(store: store)
-                .id(store.current.id)
-        }
+        MessageHistory(store:store)
+            .id(store.current.id)
+            .environment(speech)
+            .onChange(of:store.current.id) { speech.stop() }
+            .onDisappear { speech.stop() }
     }
 }
 
 private struct MessageHistory: View {
     let store: Store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var position = ScrollPosition(idType: String.self, edge: .bottom)
-    @State private var nearBottom = true
+    @State private var position = ScrollPosition(idType: String.self)
     @State private var browsingHistory = false
+    @State private var nearBottom = true
+    @State private var contentOverflows = false
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 22) {
+            LazyVStack(alignment:.leading,spacing:store.current.id == "dots" ? 10 : 21) {
                 if store.more {
                     Button("载入更早的消息") {
                         browsingHistory = true
-                        // Keep the first visible message in place when the page is prepended.
-                        if let first = store.messages.first {
-                            position.scrollTo(id: first.id, anchor: .top)
-                        }
+                        if let first = store.messages.first { position.scrollTo(id:first.id,anchor:.top) }
                         store.loadOlder()
-                    }
-                    .font(.subheadline)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    }.font(.subheadline).frame(maxWidth:.infinity,minHeight:44)
                 }
                 ForEach(store.messages) { message in
-                    TranscriptRow(
-                        store: store, message: message,
-                        isLast: message.id == store.messages.last?.id
-                    )
+                    TranscriptRow(store:store,message:message,isLast:message.id == store.messages.last?.id)
+                        .id(message.id)
                 }
                 if store.current.busy && store.messages.last?.role != "assistant" {
-                    ReplyProgress()
+                    ReplyProgress(dot:store.current.id == "dots")
+                        .frame(maxWidth:.infinity,alignment:.leading)
                 }
             }
+            .frame(maxWidth:.infinity,alignment:.topLeading)
             .scrollTargetLayout()
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            .padding(.horizontal,17)
+            .padding(.top,14).padding(.bottom,12)
         }
         .scrollDismissesKeyboard(.interactively)
-        .defaultScrollAnchor(.bottom, for: .initialOffset)
-        .defaultScrollAnchor(.top, for: .alignment)
+        .scrollBounceBehavior(.basedOnSize,axes:.vertical)
+        .defaultScrollAnchor(.bottom,for:.initialOffset)
+        .defaultScrollAnchor(.top,for:.alignment)
+        .defaultScrollAnchor(.top,for:.sizeChanges)
         .scrollPosition($position)
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            let end = geometry.contentSize.height + geometry.contentInsets.bottom
-            if end + geometry.contentInsets.top <= geometry.containerSize.height + 16 { return true }
-            return end - geometry.contentOffset.y - geometry.containerSize.height <= 16
-        } action: { _, isNear in
-            nearBottom = isNear
-        }
-        .onScrollPhaseChange { oldPhase, phase, context in
-            if phase == .interacting { browsingHistory = true }
-            // SwiftUI releases the edge anchor during a drag. Reattach only after
-            // the user returns to the end, never in response to individual tokens.
-            guard phase == .idle, oldPhase == .interacting || oldPhase == .decelerating else { return }
-            let geometry = context.geometry
-            let end = geometry.contentSize.height + geometry.contentInsets.bottom
-            if end - geometry.contentOffset.y - geometry.containerSize.height <= 16 {
-                browsingHistory = false
-                position.scrollTo(edge: .bottom)
+        .onScrollGeometryChange(for:HistoryMetrics.self) { g in
+            let height = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom
+            let excess = height - g.containerSize.height
+            return HistoryMetrics(height:height,overflows:excess > 1,
+                near:excess <= 16 || excess - g.contentOffset.y - g.contentInsets.top <= 16)
+        } action: { old, latest in
+            nearBottom = latest.near
+            contentOverflows = latest.overflows
+            if !latest.overflows { browsingHistory = false }
+            if !browsingHistory && latest.overflows && !latest.near &&
+                (latest.height > old.height || !old.overflows) {
+                position.scrollTo(edge:.bottom)
             }
         }
-        .onChange(of: store.messages.last?.id) {
-            if store.messages.last?.role == "user" { goToLatest() }
+        .onScrollPhaseChange { old, phase, context in
+            if phase == .interacting { browsingHistory = true }
+            guard phase == .idle, old == .interacting || old == .decelerating else { return }
+            let g = context.geometry
+            let gap = g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height
+            browsingHistory = gap > 16 && contentOverflows
         }
-        .overlay(alignment: .bottom) {
-            if browsingHistory && !nearBottom {
-                Button(action: goToLatest) {
-                    Label("回到最新消息", systemImage: "arrow.down")
-                        .labelStyle(.iconOnly)
-                        .font(.body.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .padding(.bottom, 8)
+        .onChange(of:store.messages.last?.id) {
+            if store.messages.last?.role == "user" {
+                browsingHistory = false
+                if contentOverflows { goToLatest() }
+            }
+        }
+        .overlay(alignment:.bottom) {
+            if browsingHistory && !nearBottom && contentOverflows {
+                Button("回到最新消息",systemImage:"arrow.down",action:goToLatest)
+                    .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
+                    .controlSize(.large).padding(.bottom,8)
             }
         }
     }
 
     private func goToLatest() {
         browsingHistory = false
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
-            position.scrollTo(edge: .bottom)
-        }
+        withAnimation(reduceMotion ? nil : .smooth(duration:0.25)) { position.scrollTo(edge:.bottom) }
     }
 }
 
+private struct HistoryMetrics: Equatable {
+    let height: CGFloat
+    let overflows: Bool
+    let near: Bool
+}
+
 private struct ReplyProgress: View {
+    let dot: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var pulse = false
     var body: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text("正在回复…")
+        HStack(spacing:5) {
+            ForEach(0..<(dot ? 3 : 1),id:\.self) { index in
+                Circle().fill(dot ? Color.secondary : Color.blue)
+                    .frame(width:dot ? 7 : 15,height:dot ? 7 : 15)
+                    .scaleEffect(pulse ? 0.72 : 1)
+                    .opacity(pulse ? 0.56 : 1)
+                    .animation(reduced ? nil : .easeInOut(duration:0.63)
+                        .delay(Double(index)*0.13).repeatForever(autoreverses:true),value:pulse)
+            }
         }
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
+        .frame(height:23)
+        .padding(.horizontal,dot ? 14 : 0)
+        .padding(.vertical,dot ? 9 : 0)
+        .background(dot ? Color(uiColor:.secondarySystemBackground) : .clear,in:.capsule)
+        .onAppear { pulse = !reduced }
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel("正在思考")
     }
 }
 
@@ -121,7 +134,16 @@ private struct TranscriptRow: View {
     @State private var pendingText = ""
     @State private var sendImmediately = false
 
-    private var streaming: Bool { isLast && store.current.busy }
+    private var dot: Bool { store.current.id == "dots" }
+    private var streaming: Bool { isLast && store.presentingReply }
+    private var visibleText: String {
+        store.flow.activeID == message.id ? store.flow.visible : message.text
+    }
+    private var request: Message? {
+        guard let i = store.messages.lastIndex(where: { $0.id == message.id }), i > 0,
+              store.messages[i-1].role == "user" else { return nil }
+        return store.messages[i-1]
+    }
 
     var body: some View {
         Group {
@@ -156,9 +178,10 @@ private struct TranscriptRow: View {
                     .lineSpacing(2)
             }
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 11)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+        .foregroundStyle(dot ? Color.white : Color(uiColor:.link))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(dot ? Color(red:0,green:0.61,blue:0.94) : Color.blue.opacity(0.085),in:RoundedRectangle(cornerRadius:21,style:.continuous))
         .overlay {
             if contrast == .increased {
                 RoundedRectangle(cornerRadius: 20).stroke(.secondary)
@@ -184,63 +207,38 @@ private struct TranscriptRow: View {
     }
 
     private var reply: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !message.tools.isEmpty {
-                ToolDetails(tools: message.tools)
-            }
-            if streaming {
-                if !message.text.isEmpty {
-                    Text(verbatim: message.text)
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
-                } else if message.approvals.isEmpty {
-                    ReplyProgress()
+        VStack(alignment:.leading,spacing:5) {
+            if !message.tools.isEmpty { ToolDetails(tools:message.tools) }
+            if !visibleText.isEmpty {
+                if dot {
+                    DotBubbles(text:visibleText, streaming:streaming)
+                        .padding(.trailing,typeSize.isAccessibilitySize ? 0 : 44)
+                        .contextMenu {
+                            Button("复制",systemImage:"doc.on.doc") { UIPasteboard.general.string = visibleText }
+                            ShareLink(item:visibleText)
+                            if let request, !request.text.isEmpty {
+                                Button("重试",systemImage:"arrow.clockwise") { prepare(request,send:true) }
+                                    .disabled(!store.readyForInput)
+                            }
+                        }
+                } else {
+                    RichText(text:visibleText,streaming:streaming)
                 }
-            } else if !message.text.isEmpty {
-                RichText(text: message.text)
+            } else if streaming && message.approvals.isEmpty && message.proposal == nil {
+                ReplyProgress(dot:dot)
             }
-            if !message.diff.isEmpty {
-                DiffButton(diff: message.diff)
-            }
-            ForEach(message.approvals) { approval in
-                ApprovalRequest(store: store, approval: approval)
-            }
+            if !message.diff.isEmpty { DiffButton(diff:message.diff) }
+            ForEach(message.approvals) { approval in ApprovalRequest(store:store,approval:approval) }
             if let proposal = message.proposal, !proposal.isEmpty {
-                DotsProposal(api: store.api, json: proposal)
+                DotsProposal(api:store.api,json:proposal)
             }
-            if !streaming {
-                responseActions
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var responseActions: some View {
-        HStack(spacing: 0) {
-            if !message.text.isEmpty {
-                TranscriptCopy(text: message.text, label: "复制回复")
-            }
-            if isLast, let request = store.messages.dropLast().last,
-               request.role == "user", !request.text.isEmpty, request.files.isEmpty {
-                Button {
-                    prepare(request, send: true)
-                } label: {
-                    Label("重新发送上一条消息", systemImage: "arrow.clockwise")
-                        .labelStyle(.iconOnly)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-            }
-            if !message.usage.isEmpty {
-                Text(verbatim: message.usage)
-                    .font(.caption.monospacedDigit())
-                    .accessibilityLabel("用量 \(message.usage)")
-                    .padding(.leading, 6)
+            if !dot && !streaming && !message.text.isEmpty {
+                ResponseActions(store:store,message:message,request:request) { source,send in
+                    prepare(source,send:send)
+                }.transition(.opacity)
             }
         }
-        .buttonStyle(.plain)
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
+        .frame(maxWidth:.infinity,alignment:.leading)
     }
 
     private func prepare(_ source: Message, send: Bool) {
@@ -258,29 +256,23 @@ private struct TranscriptRow: View {
         store.draft = pendingText
         // History only contains display names. Never attach unrelated draft files.
         store.attachments = []
-        if sendImmediately { store.send() }
+        if sendImmediately { store.send() } else { store.requestedInput += 1 }
     }
 }
 
-private struct TranscriptCopy: View {
-    let text: String
-    let label: String
-    @State private var copied: UUID?
-
+private struct DotBubbles: View {
+    let text:String
+    let streaming:Bool
     var body: some View {
-        Button {
-            UIPasteboard.general.string = text
-            copied = UUID()
-        } label: {
-            Image(systemName: copied == nil ? "doc.on.doc" : "checkmark")
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel(copied == nil ? label : "已复制")
-        .task(id: copied) {
-            guard copied != nil else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            if !Task.isCancelled { copied = nil }
+        let pieces = text.components(separatedBy:"\n\n").filter { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+        let groups = text.contains("```") || pieces.count < 2 ? [text] : [pieces[0],pieces.dropFirst().joined(separator:"\n\n")]
+        VStack(alignment:.leading,spacing:4) {
+            ForEach(groups.indices,id:\.self) { index in
+                RichText(text:groups[index],streaming:streaming && index == groups.count - 1,fillWidth:false)
+                    .fixedSize(horizontal:false,vertical:true)
+                    .padding(.horizontal,14).padding(.vertical,10)
+                    .background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:21,style:.continuous))
+            }
         }
     }
 }
@@ -304,7 +296,7 @@ private struct ToolDetails: View {
             Label("工具记录（\(tools.count)）", systemImage: "terminal")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
-                .frame(minHeight: 44)
+                .frame(minHeight: 30)
         }
         .tint(.secondary)
     }
