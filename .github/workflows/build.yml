@@ -149,7 +149,7 @@ jobs:
           bash smoke.sh "$DOTCHAT_SIMULATOR" io.dotchat.mobile
 
   publish:
-    name: Publish versioned IPA
+    name: Publish iPhone and Linux packages
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [server, ios]
     runs-on: ubuntu-latest
@@ -157,6 +157,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: DotChat-unsigned
@@ -172,12 +175,19 @@ jobs:
           tag="$GITHUB_REF_NAME"
           ipa="DotChat-$tag-unsigned.ipa"
           test -s "$ipa"
+          linux="DotChat-$tag-linux.tar.gz"
+          git -C .. archive --format=tar.gz --prefix="DotChat-$tag/" "$GITHUB_SHA" -- server deploy docs/deploy.md docs/api.md README.md > "$linux"
+          tar -xzf "$linux"
+          for script in "DotChat-$tag"/deploy/*.sh; do bash -n "$script"; done
+          test -s "DotChat-$tag/server/package-lock.json"
+          sha256sum "$linux" >> SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$ipa" SHA256SUMS.txt --clobber
+            gh release upload "$tag" "$ipa" "$linux" SHA256SUMS.txt --clobber
           else
             flags=()
             if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
             gh release create "$tag" --verify-tag --title "DotChat $tag" \
-              --notes "适用于 iOS 26 及以上的 iPhone。下载 IPA 后请自行签名安装。SHA256SUMS.txt 用于校验下载文件。" \
-              "${flags[@]}" "$ipa" SHA256SUMS.txt
+              --notes "iPhone 需要 iOS 26 或更高版本，下载 IPA 后自行签名安装。Linux 压缩包包含服务端源码、锁定依赖清单与安装脚本。请按 [部署指南](https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/deploy.md) 配置服务，再从「我的 → 配对服务器」连接。SHA256SUMS.txt 可校验两个文件。" \
+              "${flags[@]}" "$ipa" "$linux" SHA256SUMS.txt
           fi

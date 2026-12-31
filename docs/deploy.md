@@ -4,6 +4,15 @@
 
 ## 1. 安装用户服务
 
+可以克隆仓库，也可以从 [GitHub 发布页](https://github.com/RelayxAPI032/DotChat/releases/latest) 下载 `linux.tar.gz` 结尾的安装包与 `SHA256SUMS.txt`。下载到同一目录后用下面的命令校验并解压，按实际版本替换 `v1.0.0`。首次安装需要联网下载 npm 依赖。
+
+```bash
+version=v1.0.0
+file="DotChat-$version-linux.tar.gz"
+grep -F "$file" SHA256SUMS.txt | sha256sum -c - &&
+  tar -xzf "$file" && cd "DotChat-$version"
+```
+
 准备 Bash、GNU coreutils、flock、curl、用户级 systemd、Node.js 24.12 或更高的 24.x 版本、npm 和 Codex。用该账号登录，在仓库根目录执行以下命令。安装脚本无需 sudo。
 
 ```bash
@@ -66,7 +75,7 @@ cd "$HOME/.local/share/dotchat/server"
 npm run pair -- https://example.org
 ```
 
-用 iPhone 扫码或输入 HTTPS 地址与配对码。地址不带子路径、参数或账号。配对码 10 分钟内有效，只能使用一次，重新生成会使旧码失效。保护终端输出，勿分享二维码、配对码或设备令牌。在手机发送一条消息并检查实时回复，确认 Codex 和 WebSocket 均可用。
+在 iPhone 上打开 DotChat，进入「我的 → 配对服务器」，扫码或输入 HTTPS 地址与配对码。地址不带子路径、参数或账号。配对码 10 分钟内有效，只能使用一次，重新生成会使旧码失效。保护终端输出，勿分享二维码、配对码或设备令牌。在手机发送一条消息并检查实时回复，确认 Codex 和 WebSocket 均可用。
 
 ```bash
 npm run pair -- --list
@@ -100,4 +109,4 @@ systemctl --user reset-failed dotchat.service
 systemctl --user restart dotchat.service
 ```
 
-先在本地查看状态和日志，修复配置后再执行最后两行。遇到 502，先确认本机健康接口和代理端口。若能配对但无法收到回复，检查 Codex 的账号、模型以及用户服务是否具备提供方需要的环境变量。systemd 不会自动执行交互终端的启动脚本。敏感配置留在服务端，切勿提交数据库、日志、密钥或备份。
+先在本地查看状态和日志，修复配置后再执行最后两行。遇到 502，先确认本机健康接口和代理端口。若能配对但无法收到回复，请确认运行服务的 Linux 账号与原来运行 Codex 的账号一致。服务会继承该账号的默认 Codex 配置。若原有中转服务依赖自定义 `CODEX_HOME` 或提供方环境变量，请在本机 `~/.config/dotchat/server.env` 按原变量名设置，再执行 `systemctl --user restart dotchat.service`。systemd 不会自动执行交互终端的启动脚本。手机填写 DotChat 的 HTTPS 地址。中转站 URL 和密钥仅用于服务器上的 Codex，切勿提交数据库、日志、密钥或备份。
