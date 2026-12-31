@@ -39,6 +39,10 @@
     </array>
     <key>NSCameraUsageDescription</key>
     <string>用于扫描服务器配对码，或拍摄照片作为当前对话的附件。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>仅在点按语音输入时录音，识别后删除本机临时录音。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>将普通话录音在本机转换为可编辑的草稿，确认发送后才提交文字。</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>用于选择要发给 Codex 的照片。</string>
     <key>NSLocalNetworkUsageDescription</key>

@@ -21,6 +21,8 @@ struct Composer: View {
     @State private var takingPhoto = false
     @State private var cameraDenied = false
     @State private var pending: AttachmentImport?
+    @State private var dictation = Dictation()
+    @Environment(\.scenePhase) private var scenePhase
 
     private var available: Int { AttachmentImport.maxCount - store.attachments.count }
     private var canSend: Bool {
@@ -50,7 +52,9 @@ struct Composer: View {
                                 .frame(minWidth:44,minHeight:44)
                                 .disabled(!store.online || store.steering || pending != nil)
                         }
-                        action
+                        if dictation.phase != .idle || (!store.current.busy && store.draft.isEmpty && store.attachments.isEmpty) {
+                            voiceControls
+                        } else { action }
                     }
                 }
                 .padding(3)
@@ -89,7 +93,9 @@ struct Composer: View {
         } message: {
             Text("要拍摄照片，请在设置中允许 DotChat 使用相机。")
         }
-        .onChange(of: store.current.id) { pending = nil }
+        .onChange(of: store.current.id) { pending = nil; dictation.cancel() }
+        .onChange(of: scenePhase) { _,p in if p == .background { dictation.cancel() } }
+        .onDisappear { dictation.cancel() }
         .task(id: pending?.id) {
             guard let job = pending else { return }
             do {
@@ -125,6 +131,33 @@ struct Composer: View {
         .menuOrder(.fixed)
         .buttonStyle(.plain)
         .tint(.primary)
+    }
+
+    @ViewBuilder private var voiceControls: some View {
+        if dictation.phase == .idle {
+            Button("语音输入",systemImage:"mic") { dictation.toggle(store) }
+                .labelStyle(.iconOnly).buttonStyle(.plain)
+                .font(.title3.weight(.medium)).frame(minWidth:44,minHeight:44)
+        } else {
+            Button("取消听写",systemImage:"xmark") { dictation.cancel() }
+                .labelStyle(.iconOnly).buttonStyle(.plain).frame(minWidth:44,minHeight:44)
+        }
+        Button {
+            dictation.toggle(store)
+        } label: {
+            ZStack {
+                Circle().fill(dictation.phase == .recording ? Color.red : Color.blue).frame(width:34,height:34)
+                if dictation.phase == .transcribing || dictation.phase == .permission {
+                    ProgressView().controlSize(.small).tint(.white)
+                } else {
+                    Image(systemName:dictation.phase == .recording ? "stop.fill" : "waveform")
+                        .font(.body.weight(.semibold)).foregroundStyle(.white)
+                        .contentTransition(.symbolEffect(.replace))
+                }
+            }.frame(width:44,height:44).contentShape(Circle())
+        }.buttonStyle(.plain)
+        .accessibilityLabel(dictation.phase == .recording ? "结束录音并转文字" : "语音转文字")
+        .sensoryFeedback(.selection,trigger:dictation.phase == .recording)
     }
 
     private var action: some View {

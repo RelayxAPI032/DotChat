@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.screenshots && github.run_id || 'main' }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
@@ -42,7 +42,7 @@ jobs:
   ios:
     name: iPhone IPA
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,12 +101,14 @@ jobs:
               sys.exit("No iPhone with an iOS 26 runtime is available")
           print(max(options)[2])
           ')"
-          xcrun simctl bootstatus "$device" -b
+          xcrun simctl boot "$device" || true
+          echo "DOTCHAT_SIMULATOR=$device" >> "$GITHUB_ENV"
           xcodebuild -project DotChat.xcodeproj -scheme DotChat \
             -configuration Debug -sdk iphonesimulator -destination "id=$device" \
             -derivedDataPath build/Simulator build
           app="build/Simulator/Build/Products/Debug-iphonesimulator/DotChat.app"
           bundle="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+          xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
           mkdir -p build/Screenshots
           for mode in light dark; do
@@ -144,8 +146,7 @@ jobs:
         if: inputs.screenshots
         working-directory: ios
         run: |
-          device=$(xcrun simctl list devices booted -j | python3 -c 'import sys,json; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["state"] == "Booted" and d["name"].startswith("iPhone")))')
-          bash smoke.sh "$device" io.dotchat.mobile
+          bash smoke.sh "$DOTCHAT_SIMULATOR" io.dotchat.mobile
 
   publish:
     name: Publish versioned IPA
