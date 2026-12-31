@@ -47,6 +47,27 @@ struct Composer: View {
     }
 
     var body: some View {
+        inputBarWithPresentations
+            .onChange(of: store.current.id) { pending = nil; dictation.cancel() }
+            .onChange(of: ObjectIdentifier(store)) { dictation.cancel() }
+            .onChange(of: active) { _, visible in if !visible { dictation.cancel() } }
+            .onChange(of: reduced) { _, value in dictation.reduced = value }
+            .onChange(of: scenePhase) { _, p in
+                if p == .background { dictation.cancel() }
+                if p == .active { openingSettings = false }
+            }
+            .onDisappear {
+                dictation.cancel()
+                if gallery == nil && !takingPhoto && !pickingFiles && !pickingPhotos && !openingSettings {
+                    systemInteraction = false
+                }
+            }
+            .task(id: ImportKey(job: pending?.id, owner: ObjectIdentifier(store))) {
+                await importPending()
+            }
+    }
+
+    private var inputBarWithPresentations: some View {
         inputBar
         .fullScreenCover(item: $gallery) { ImageLightbox(store: store, selection: $0) }
         .onChange(of: store.attachments.isEmpty) { _, empty in
@@ -91,33 +112,20 @@ struct Composer: View {
         } message: {
             Text("要拍摄照片，请在设置中允许 DotChat 使用相机。")
         }
-        .onChange(of: store.current.id) { pending = nil; dictation.cancel() }
-        .onChange(of: ObjectIdentifier(store)) { dictation.cancel() }
-        .onChange(of: active) { _, visible in if !visible { dictation.cancel() } }
-        .onChange(of: reduced) { _, value in dictation.reduced = value }
-        .onChange(of: scenePhase) { _,p in
-            if p == .background { dictation.cancel() }
-            if p == .active { openingSettings = false }
+    }
+
+    private func importPending() async {
+        guard let job = pending else { return }
+        do {
+            let files = try await job.read()
+            guard !Task.isCancelled, job.id == pending?.id, job.chat == store.current.id else { return }
+            try AttachmentImport.validate(store.attachments + files)
+            store.attachments.append(contentsOf: files)
+        } catch {
+            guard !Task.isCancelled, job.id == pending?.id else { return }
+            store.error = (error as? AttachmentImport.Failure)?.message ?? "无法读取附件，请重新选择。"
         }
-        .onDisappear {
-            dictation.cancel()
-            if gallery == nil && !takingPhoto && !pickingFiles && !pickingPhotos && !openingSettings {
-                systemInteraction = false
-            }
-        }
-        .task(id: ImportKey(job:pending?.id, owner:ObjectIdentifier(store))) {
-            guard let job = pending else { return }
-            do {
-                let files = try await job.read()
-                guard !Task.isCancelled, job.id == pending?.id, job.chat == store.current.id else { return }
-                try AttachmentImport.validate(store.attachments + files)
-                store.attachments.append(contentsOf: files)
-            } catch {
-                guard !Task.isCancelled, job.id == pending?.id else { return }
-                store.error = (error as? AttachmentImport.Failure)?.message ?? "无法读取附件，请重新选择。"
-            }
-            pending = nil
-        }
+        pending = nil
     }
 
     private var inputBar: some View {
