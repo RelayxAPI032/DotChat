@@ -12,6 +12,7 @@ import SwiftUI
                 old.clearCache()
                 let fresh = Store(api: api ?? API(url: URL(string:"https://example.invalid")!,token:""))
                 if api != nil && old.api.token.isEmpty {
+                    if old.current.id == "dots" { fresh.current = Chat(id:"dots",title:"Dots") }
                     fresh.draft = old.draft
                     fresh.attachments = old.attachments
                 }
@@ -172,6 +173,7 @@ private struct Home: View {
                     }
                 })
         }
+        .onAppear { if dots { tab = .assistant } }
         .onChange(of:store.current.id) { _,id in
             if id == "dots" && tab == .chats { tab = .assistant }
             if id != "dots" && tab == .assistant { tab = .chats }
@@ -239,28 +241,23 @@ private struct Home: View {
                         }.frame(width:22,height:22)
                     }.accessibilityLabel("侧边栏")
                 }
-                ToolbarSpacer(.fixed,placement:.topBarLeading)
-                ToolbarItem(placement:.topBarLeading) {
+                ToolbarItem(placement:.principal) {
                     if unpaired {
-                        Button { show(.pair) } label: {
-                            HStack(spacing:5) {
-                                Image(systemName:"sparkle")
-                                Text(assistant ? "Dots" : "连接")
-                            }.font(.headline)
-                        }.tint(.blue).accessibilityLabel("配对服务器")
+                        Text(assistant ? "Dots" : "Codex").font(.headline)
                     } else {
                         Menu { modelControls } label: {
                             HStack(spacing:5) {
-                                Image(systemName:store.online ? "sparkle" : "wifi.slash")
-                                Text(assistant ? "Dots" : store.current.model.isEmpty ? "Codex" : store.current.model).lineLimit(1)
-                                Image(systemName:"chevron.down").font(.caption2.bold())
-                            }.font(.headline).foregroundStyle(.blue)
-                        }.tint(.blue)
+                                if !store.online { Image(systemName:"wifi.slash").font(.caption) }
+                                Text(assistant ? "Dots" : store.current.model.isEmpty ? "Codex" : store.current.model)
+                                    .lineLimit(1).truncationMode(.middle)
+                                Image(systemName:"chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                            }.font(.headline)
+                        }.tint(.primary)
                     }
                 }
                 ToolbarItem(placement:.topBarTrailing) {
-                    if assistant { Button("Dots 设置",systemImage:"ellipsis") { show(.dots) } }
-                    else { Button("新对话",systemImage:"square.and.pencil") { store.newChat() } }
+                    if assistant { Button("Dots 设置",systemImage:"ellipsis") { show(.dots) }.labelStyle(.iconOnly) }
+                    else { Button("新对话",systemImage:"square.and.pencil") { store.newChat() }.labelStyle(.iconOnly) }
                 }
             }
         }
@@ -273,9 +270,10 @@ private struct Home: View {
                 shortcut("安排定时任务","clock"){ store.draft = "每天上午九点"; editing = true }
                 shortcut("管理记忆与任务","slider.horizontal.3"){ show(.dots) }
             } else {
-                shortcut("查看服务器文件","folder"){ show(.files) }
+                if unpaired { shortcut("连接我的服务器","qrcode.viewfinder"){ show(.pair) } }
+                else { shortcut("查看服务器文件","folder"){ show(.files) } }
                 shortcut("撰写或编辑","pencil"){ store.draft = "帮我撰写"; editing = true }
-                shortcut("选择项目","square.stack.3d.up"){ show(.projects) }
+                if !unpaired { shortcut("选择项目","square.stack.3d.up"){ show(.projects) } }
             }
         }.padding(.horizontal,26).padding(.bottom,4)
     }

@@ -19,12 +19,14 @@ private struct MessageHistory: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var position = ScrollPosition(idType: String.self, edge: .bottom)
     @State private var nearBottom = true
+    @State private var browsingHistory = false
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
                 if store.more {
                     Button("载入更早的消息") {
+                        browsingHistory = true
                         // Keep the first visible message in place when the page is prepended.
                         if let first = store.messages.first {
                             position.scrollTo(id: first.id, anchor: .top)
@@ -54,17 +56,20 @@ private struct MessageHistory: View {
         .scrollPosition($position)
         .onScrollGeometryChange(for: Bool.self) { geometry in
             let end = geometry.contentSize.height + geometry.contentInsets.bottom
+            if end + geometry.contentInsets.top <= geometry.containerSize.height + 16 { return true }
             return end - geometry.contentOffset.y - geometry.containerSize.height <= 16
         } action: { _, isNear in
             nearBottom = isNear
         }
         .onScrollPhaseChange { oldPhase, phase, context in
+            if phase == .interacting { browsingHistory = true }
             // SwiftUI releases the edge anchor during a drag. Reattach only after
             // the user returns to the end, never in response to individual tokens.
             guard phase == .idle, oldPhase == .interacting || oldPhase == .decelerating else { return }
             let geometry = context.geometry
             let end = geometry.contentSize.height + geometry.contentInsets.bottom
             if end - geometry.contentOffset.y - geometry.containerSize.height <= 16 {
+                browsingHistory = false
                 position.scrollTo(edge: .bottom)
             }
         }
@@ -72,7 +77,7 @@ private struct MessageHistory: View {
             if store.messages.last?.role == "user" { goToLatest() }
         }
         .overlay(alignment: .bottom) {
-            if !nearBottom {
+            if browsingHistory && !nearBottom {
                 Button(action: goToLatest) {
                     Label("回到最新消息", systemImage: "arrow.down")
                         .labelStyle(.iconOnly)
@@ -87,6 +92,7 @@ private struct MessageHistory: View {
     }
 
     private func goToLatest() {
+        browsingHistory = false
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
             position.scrollTo(edge: .bottom)
         }

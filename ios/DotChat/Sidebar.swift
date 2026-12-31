@@ -18,35 +18,37 @@ struct Sidebar: View {
             .sorted { $0.updated > $1.updated }
     }
 
-    @State private var expanded = false
     @State private var searchOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
-            HStack {
+            HStack(spacing:0) {
                 if searchOpen {
                     TextField("搜索对话",text:$query)
                         .focused($searching)
                         .submitLabel(.search)
                         .onAppear { searching = true }
+                        .padding(.leading,12)
+                    link("关闭搜索","xmark"){
+                        withAnimation(reduced ? nil : .snappy) {
+                            query = ""; searching = false; searchOpen = false
+                        }
+                    }.fixedSize()
                 } else {
-                    Text(archived ? "已归档" : "DotChat").font(.title2.bold())
-                }
-                Spacer()
-                Button {
-                    withAnimation(reduced ? nil : .snappy) {
-                        searchOpen.toggle()
-                        if !searchOpen { query = "";searching = false }
+                    link("搜索对话","magnifyingglass") {
+                        withAnimation(reduced ? nil : .snappy) { searchOpen = true }
                     }
-                } label: {
-                    Image(systemName:searchOpen ? "xmark" : "magnifyingglass")
-                        .font(.title3.weight(.medium))
-                        .frame(minWidth:28,minHeight:28)
+                    link("服务器文件","folder"){ show(.files) }
+                    link("项目","square.stack.3d.up"){ show(.projects) }
+                    link("导入对话","tray.and.arrow.down"){ show(.history) }
+                    link(archived ? "返回对话" : "已归档",archived ? "archivebox.fill" : "archivebox"){
+                        withAnimation(reduced ? nil : .snappy) { archived.toggle() }
+                    }.foregroundStyle(archived ? Color.blue : Color.primary)
                 }
-                .buttonStyle(.glass).buttonBorderShape(.circle)
-                .accessibilityLabel(searchOpen ? "关闭搜索" : "搜索")
             }
-            .padding(.leading,30).padding(.trailing,24).frame(minHeight:54)
+            .padding(.vertical,3)
+            .glassEffect(.regular,in:.capsule)
+            .padding(.horizontal,14).padding(.vertical,8)
             .task(id:query) {
                 guard !query.isEmpty else { return }
                 results = store.chats.filter { $0.title.localizedCaseInsensitiveContains(query) }
@@ -56,43 +58,20 @@ struct Sidebar: View {
                 }
             }
             List {
-                if query.isEmpty && !archived {
-                    Group {
-                        link("服务器文件","folder"){ show(.files) }
-                        link("定时任务","clock"){ show(.dots) }
-                        link("项目","books.vertical"){ show(.projects) }
-                        link("导入对话","tray.and.arrow.down"){ show(.history) }
-                        link("已归档","archivebox"){ archived = true }
-                    }
-                    .listRowInsets(EdgeInsets(top:0,leading:32,bottom:0,trailing:26))
-                    .listRowSeparator(.hidden).listRowBackground(Color.clear)
-                    VStack { Divider() }.frame(maxWidth:.infinity)
-                        .listRowInsets(EdgeInsets(top:0,leading:32,bottom:0,trailing:32))
-                        .listRowBackground(Color.clear).listRowSeparator(.hidden)
-                } else if archived {
-                    Button("返回对话",systemImage:"chevron.left"){ archived = false }
-                        .listRowSeparator(.hidden).listRowBackground(Color.clear)
-                }
                 let chats = rows
-                let sorted = chats.filter(\.pinned) + chats.filter { !$0.pinned }
-                group(expanded || !query.isEmpty || archived ? sorted : Array(sorted.prefix(6)))
-                if !expanded && query.isEmpty && !archived && sorted.count > 6 {
-                    Button("查看全部…"){ withAnimation(reduced ? nil : .smooth){ expanded = true } }
-                        .foregroundStyle(.secondary).listRowSeparator(.hidden).listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top:0,leading:32,bottom:0,trailing:24))
-                }
+                group(chats.filter(\.pinned) + chats.filter { !$0.pinned })
             }
             .listStyle(.plain).scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight,48)
             .scrollDismissesKeyboard(.interactively)
             HStack {
                 Button { store.newChat(); close() } label: {
-                    Label("聊天",systemImage:"square.and.pencil").font(.headline)
-                        .padding(.horizontal,8).frame(minHeight:33)
-                }.buttonStyle(.glassProminent).tint(.blue)
+                    Image(systemName:"square.and.pencil").font(.title3.weight(.medium)).frame(width:30,height:30)
+                }.buttonStyle(.glassProminent).buttonBorderShape(.circle).tint(.blue)
+                    .accessibilityLabel("新对话")
                 Spacer()
                 Button { show(.settings) } label: {
-                    Image(systemName:"person.crop.circle.fill").font(.title).foregroundStyle(.orange)
+                    Image(systemName:"person.crop.circle").font(.title2).frame(width:30,height:30)
                 }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("个人设置")
             }.padding(.horizontal,28).padding(.bottom,8)
         }
@@ -114,11 +93,10 @@ struct Sidebar: View {
 
     private func link(_ title:String,_ symbol:String,action:@escaping ()->Void) -> some View {
         Button(action:action) {
-            HStack(spacing:14) {
-                Image(systemName:symbol).font(.title3.weight(.medium)).frame(width:22)
-                Text(title).font(.body.weight(.medium))
-            }.frame(maxWidth:.infinity,minHeight:48,alignment:.leading).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            Image(systemName:symbol).font(.title3.weight(.medium))
+                .frame(minWidth:44,maxWidth:.infinity,minHeight:44)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(Text(title)).help(Text(title))
     }
 
     @ViewBuilder private func activity(_ c:Chat) -> some View {

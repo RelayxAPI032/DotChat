@@ -134,11 +134,7 @@ struct Composer: View {
     }
 
     @ViewBuilder private var voiceControls: some View {
-        if dictation.phase == .idle {
-            Button("语音输入",systemImage:"mic") { dictation.toggle(store) }
-                .labelStyle(.iconOnly).buttonStyle(.plain)
-                .font(.title3.weight(.medium)).frame(minWidth:44,minHeight:44)
-        } else {
+        if dictation.phase != .idle {
             Button("取消听写",systemImage:"xmark") { dictation.cancel() }
                 .labelStyle(.iconOnly).buttonStyle(.plain).frame(minWidth:44,minHeight:44)
         }
