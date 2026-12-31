@@ -39,6 +39,8 @@ struct Sidebar: View {
             List {
                 if !searchOpen && !archived {
                     quickActions
+                    localItems(store.pendingChats, title:"待发送", symbol:"tray.and.arrow.up")
+                    localItems(store.savedDrafts, title:"本机草稿", symbol:"doc.text")
                     VStack { Divider() }.frame(maxWidth:.infinity)
                         .listRowInsets(EdgeInsets(top: 10, leading: 32, bottom: 10, trailing: 24))
                         .listRowSeparator(.hidden)
@@ -187,13 +189,32 @@ struct Sidebar: View {
 
             results = []
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, store.online else { return }
+            guard !Task.isCancelled, !store.api.token.isEmpty else { return }
 
             if query.utf16.count <= 150,
                let hits: [Chat] = try? await store.api.get("/search", query: ["q": query]),
                !Task.isCancelled {
                 results = hits
             }
+        }
+    }
+
+    @ViewBuilder private func localItems(_ chats:[Chat], title:String, symbol:String) -> some View {
+        if !chats.isEmpty {
+            Menu {
+                ForEach(chats) { chat in
+                    Button(chat.title.isEmpty ? "新对话" : chat.title) {
+                        endSearch()
+                        store.select(chat)
+                        close()
+                    }
+                }
+            } label: {
+                actionLabel("\(title)（\(chats.count)）",symbol:symbol)
+            }
+            .listRowInsets(EdgeInsets(top:0,leading:32,bottom:0,trailing:20))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
         }
     }
 

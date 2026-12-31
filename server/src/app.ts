@@ -62,8 +62,12 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   const ok={ok:true};
   app.get('/health',async()=>ok);
   app.get('/state',async()=>({projects:projects.map(({id,name,writable})=>({id,name,writable})),chats:db.list(),seq}));
+  // Foreground refreshes and reconnects can arrive together. Share only the
+  // catalog lookup, never a turn process, approvals or project state.
+  let pendingModels:ReturnType<CodexEngine['models']>|undefined;
   app.get('/models',async()=>{
-    const catalog = await engine.models().catch(error=>{
+    pendingModels ??= engine.models().finally(()=>{pendingModels=undefined});
+    const catalog = await pendingModels.catch(error=>{
       if(!models.length && !fallback.size)throw error;
       return [];
     });
@@ -107,10 +111,8 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     return ok;
   });
   app.post('/stop',async req=>{
-    const {id}=z.object({id:idSchema}).parse(req.body);
-    const run=turns.active.get(id);
-    if(run)await engine.interrupt(run.runId);
-    else if(turns.busy(id))fail(409,'附件处理中，请稍后重试');
+    const {id,requestId}=z.object({id:idSchema,requestId:z.uuid().optional()}).parse(req.body);
+    await turns.stop(id,requestId);
     return ok;
   });
   app.post('/approve',async req=>{

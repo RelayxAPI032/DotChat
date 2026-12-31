@@ -37,7 +37,10 @@ private struct MessageHistory: View {
                         .padding(.horizontal,17)
                         .id(message.id)
                 }
-                if store.current.busy && store.messages.last?.role != "assistant" {
+                if let failure = store.deliveryFailure {
+                    DeliveryIssue(store:store, reason:failure)
+                        .padding(.horizontal,17)
+                } else if store.current.busy && store.messages.last?.role != "assistant" {
                     ReplyProgress(dot:store.current.id == "dots")
                         .frame(maxWidth:.infinity,alignment:.leading)
                         .padding(.horizontal,17)
@@ -101,6 +104,33 @@ private struct HistoryMetrics: Equatable {
     let near: Bool
 }
 
+private struct DeliveryIssue: View {
+    let store: Store
+    let reason: String
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(alignment:.trailing,spacing:4) {
+            Label(reason,systemImage:"exclamationmark.circle")
+                .font(.subheadline)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal:false,vertical:true)
+                .accessibilityLabel("发送失败，\(reason)")
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing:0)) : AnyLayout(HStackLayout(spacing:16))
+            layout {
+                Button("取消发送") { store.cancelSend() }
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight:44)
+                Button("重试",systemImage:"arrow.clockwise") { store.retrySend() }
+                    .frame(minHeight:44)
+            }
+            .font(.callout.weight(.medium))
+        }
+        .frame(maxWidth:.infinity,alignment:.trailing)
+    }
+}
+
 private struct ReplyProgress: View {
     let dot: Bool
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -138,7 +168,7 @@ private struct TranscriptRow: View {
     @State private var sendImmediately = false
 
     private var dot: Bool { store.current.id == "dots" }
-    private var streaming: Bool { isLast && store.presentingReply }
+    private var streaming: Bool { isLast && store.presentingReply && store.deliveryFailure == nil }
     private var visibleText: String {
         store.flow.activeID == message.id ? store.flow.visible : message.text
     }

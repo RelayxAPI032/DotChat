@@ -1,15 +1,29 @@
 # DotChat API
 HTTPS JSON. Authorization Bearer device token except GET /health, POST /pair {code} -> {token}. POST /logout returns Ack {ok:true}. Errors include message.
 All timestamps are integer milliseconds. All ids strings. Swift records in ios/DotChat/Models.swift mirror these objects.
-- GET /state -> {projects:[Project],chats:[Chat]} includes fixed id "dots".
+- GET /state -> {projects:[Project],chats:[Chat],seq:Int} includes fixed id "dots".
 - GET /models -> [{id:string,efforts:string[],isDefault?:boolean,defaultEffort?:string,displayName?:string}]. Only the first two fields are required. Preserve all effort IDs as returned, in catalog order. An empty list means the server has no advertised levels for this model. Use the empty string to let Codex inherit an unspecified model or effort. Send IDs, never display labels. Codex reads the provider and any model_catalog_json itself. The server reads only the model defaults from config/read and the public picker fields of model/list.
 - DOTCHAT_MODELS optionally limits the picker to comma-separated model IDs in the configured order. If a relay model lacks catalog metadata, set DOTCHAT_MODEL_EFFORTS='{"relay-a":["low","high"],"relay-b":["medium"]}' in the service environment, using only levels the relay actually supports. These arrays are fallback values only. They never extend a nonempty catalog list or expand the allowlist. Restart after changing environment variables.
 - GET /messages?id=chatId&before=optionalMessageId -> {messages:[Message],more:Bool,seq:Int} ascending, latest 50.
 - POST /send {id:chatId,requestId:UUID,text,model,effort,mode,projectId,attachments:[{name,path?,data?}]} -> Ack. Client generates chat UUID on first send. Empty projectId uses isolated chat directory. mode read-only or workspace-write. Attachments use project-relative path or base64 data, max 12 MiB combined. Request ID doubles as user message ID.
-- POST /chat {id,title?,pinned?,archived?,delete?,projectId?} -> Ack. POST /stop {id} -> Ack. POST /approve {id,approvalId,allow:Bool} -> Ack.
+- POST /chat {id,title?,pinned?,archived?,delete?,projectId?} -> Ack. POST /stop {id,requestId?:UUID} -> Ack. POST /approve {id,approvalId,allow:Bool} -> Ack.
 - POST /branch {id,messageId} -> new read-only Chat. Copies up to 50 entries through the selected assistant reply as text. Starts a fresh Codex thread on the next send, without files, tools or approvals. Messages may include an optional model string.
 - GET /search?q= -> [Chat]. GET /history -> [{id,title,projectId}]. POST /import {id} -> Chat.
 - WSS /events gives full JSON frames {seq:Int,type,chatId?,message?,messageId?,text?,chat?}. type ready means refresh /state and latest messages. chat replaces header, delete removes chat, message upserts full record, delta appends text for messageId. Ignore frames <= snapshot seq. HTTP snapshot on reconnect.
 - GET /files and /file with projectId,path for listing or download. POST /file with projectId,path,action and optional data,destination,overwrite,expectedModified.
 - POST /steer {id,messageId,text} targets the in-flight assistant message and forwards a text-only turn/steer to Codex. A changed turn returns 409.
 - GET /dots and /dots/proposal?id=, POST /dots/profile, /dots/task, /dots/forget and /dots/confirm. Scheduled tasks use the Dots chat.
+
+## Delivery and recovery in v1.2
+
+HTTPS submissions do not require a WebSocket, a prior state fetch or a model catalog request. Opening a blank composer creates no server record. Persist the outgoing body locally before attempting delivery. Use the same requestId and unchanged body after a timeout, lost response or restart. New messages use new UUIDs. An Ack confirms acceptance only. Check the assistant message and chat status for the outcome.
+
+Concurrent identical submissions wait for the same acceptance. SQLite commits a request receipt, the chat header, the user message and the initial assistant message together before calling Codex. A retry of an accepted request receives the original Ack without running tools, creating another attachment or reviving a deleted chat. Request IDs are compared case-insensitively. The new request_receipts table holds only an ID and a body digest or cancellation marker. The original requests table stays compatible with v1.1. Older accepted requests have no digest and deduplicate by request ID and chat. Service restarts mark active tasks interrupted and never automatically repeat model or file operations.
+
+- A 409 on /send indicates a busy chat or project. Retry with backoff on 409, 429, network failures or transient server errors. A 401 requires device authorization. Invalid content, permissions and attachment limits require user action.
+- Reusing a requestId in another chat or changing a previously accepted v1.2 payload returns 422. For a new but invalid submission, validation failures leave no accepted receipt.
+- Pass requestId to /stop when available. A scoped stop affects only that request. If it arrives before acceptance, it persists a cancellation marker and later delivery returns 410 without creating a chat. A stop after acceptance cannot undo a completed action. Legacy /stop with only id interrupts the current chat turn.
+
+The sequence counter is shared by all chats in the running server process and resets on restart. Reconnect with a fresh /state and a latest /messages page for the selected chat. Keep separate snapshot sequence numbers for headers and messages. Buffer incoming events while snapshots load, discard events at or below their corresponding snapshot sequence, and merge messages by ID within the correct chat. A gap in the full stream requires resynchronization. While WSS is unavailable, poll HTTPS snapshots for pending work. Closing the socket leaves server tasks running.
+
+Simultaneous /models requests share a single catalog lookup. Each accepted model turn uses its own Codex app-server process with the validated working directory and approval policy. Later turns resume the stored thread ID. A warm process shared across workspaces could inherit the wrong startup configuration or approval state, so opening the app does not launch a speculative conversation.

@@ -4,6 +4,7 @@ import {mkdtemp,rm,mkdir,realpath,readFile,writeFile,access} from 'node:fs/promi
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createApp} from '../src/app.js';
 import {Database,chat,message} from '../src/database.js';
@@ -84,6 +85,10 @@ test('failed uploads can retry, and deleting a chat preserves the referenced pro
  const ref={name:'example.txt',path:'example.txt'};
  const rejected=await post('/send',{...send,attachments:[photo,{name:'bad',path:'../test'}]});
  assert.equal(rejected.statusCode,403);
+ const moved=await post('/send',{...send,attachments:[photo,{name:'gone',path:'missing.txt'}]});
+ assert.equal(moved.statusCode,404);
+ assert.equal(turns.db.get(send.id),undefined);
+ assert.equal(turns.db.receipt(send.requestId),undefined);
  const accepted=await post('/send',{...send,attachments:[photo,ref]});
  assert.equal(accepted.statusCode,200);
  assert.equal(await readFile(runs[0].images[0],'utf8'),'mock');
@@ -169,4 +174,156 @@ test('restart clears stale approval and page cursors do not duplicate rows',asyn
  assert.equal(db.get(c.id)?.status,'interrupted');
  assert.deepEqual(db.page(c.id,page.messages[0].id).messages.map(m=>m.text),['0','1','2']);
  db.close();
+});
+
+function barrier() {
+ let resolve!:()=>void;
+ const promise=new Promise<void>(yes=>{resolve=yes});
+ return {resolve,promise};
+}
+test('parallel HTTPS sends share one acceptance, even before WSS and during upload',async t=>{
+ const {get,post,send,turns,runs,finish}=await setup(t);
+ const original=turns.prepare.bind(turns);
+ const started=barrier();
+ const release=barrier();
+ let preparations=0;
+ turns.prepare=async (...args)=>{
+   preparations++;
+   started.resolve();
+   await release.promise;
+   return original(...args);
+ };
+ const photo={name:'image.png',data:Buffer.from('mock').toString('base64')};
+ const payload={...send,attachments:[photo]};
+ const submitting=post('/send',payload).then(response=>response.statusCode);
+ await started.promise;
+ try{
+   assert.equal((await get('/state')).json().chats.length,1);
+   assert.equal((await post('/send',{...payload,text:'changed'})).statusCode,422);
+   assert.equal((await post('/send',{...payload,id:randomUUID()})).statusCode,422);
+   assert.equal((await post('/send',{...payload,requestId:randomUUID()})).statusCode,409);
+   const duplicate=post('/send',{attachments:[{data:photo.data,name:photo.name}],...send,
+     requestId:send.requestId.toUpperCase()}).then(response=>response.statusCode);
+   await new Promise<void>(resolve=>setImmediate(resolve));
+   release.resolve();
+   assert.deepEqual(await Promise.all([submitting,duplicate]),[200,200]);
+ }finally{release.resolve()}
+ assert.equal(preparations,1);
+ assert.equal(runs.length,1);
+ assert.equal(await readFile(runs[0].images[0],'utf8'),'mock');
+ const seq=(await get('/state')).json().seq;
+ assert.deepEqual((await post('/send',payload)).json(),{ok:true});
+ assert.equal((await get('/state')).json().seq,seq);
+ const page=(await get('/messages?id='+send.id)).json();
+ assert.equal(page.seq,seq);
+ assert.equal(page.messages.length,2);
+ assert.equal(page.messages[0].id,send.requestId);
+ for(const replacement of [
+   {model:'other'},{effort:'persistent'},{mode:'read-only'},{projectId:''},
+   {attachments:[{...photo,data:Buffer.from('more').toString('base64')}]},
+   {attachments:[{...photo,name:'different.png'}]},{id:randomUUID()},
+ ])assert.equal((await post('/send',{...payload,...replacement})).statusCode,422);
+ finish();
+ await turns.active.get(send.id)!.completion;
+ assert.equal((await post('/send',{...payload,requestId:page.messages[1].id})).statusCode,422);
+ assert.equal((await post('/chat',{id:send.id,delete:true})).statusCode,200);
+ await assert.rejects(access(runs[0].images[0]));
+ assert.equal((await post('/send',payload)).statusCode,200);
+ assert.equal((await get('/state')).json().chats.length,1);
+ assert.equal(preparations,1);
+ assert.equal(runs.length,1);
+});
+
+test('a retry replaces only an uncommitted partial upload left by a crash',async t=>{
+ const {post,send,turns,runs,finish}=await setup(t);
+ const folder=join(turns.dir,'uploads',send.id,send.requestId,'0');
+ await mkdir(folder,{recursive:true});
+ const path=join(folder,'example.jpg');
+ await writeFile(path,'partial');
+ const payload={...send,attachments:[{name:'example.jpg',data:Buffer.from('complete').toString('base64')}]};
+ assert.equal((await post('/send',payload)).statusCode,200);
+ assert.equal(await readFile(path,'utf8'),'complete');
+ finish();await turns.active.get(send.id)!.completion;
+ assert.equal((await post('/send',payload)).statusCode,200);
+ assert.equal(await readFile(path,'utf8'),'complete');
+ assert.equal(runs.length,1);
+});
+
+test('a scoped stop can overtake an upload, never interrupts a later turn',async t=>{
+ const {get,post,send,turns,runs,finish}=await setup(t);
+ const stop={id:send.id,requestId:send.requestId};
+ assert.equal((await post('/stop',stop)).statusCode,200);
+ assert.equal((await post('/send',send)).statusCode,410);
+ assert.equal((await post('/stop',{...stop,id:randomUUID()})).statusCode,422);
+ const original=turns.prepare.bind(turns);
+ const started=barrier();
+ const release=barrier();
+ turns.prepare=async (...args)=>{
+   const input=await original(...args);
+   started.resolve();
+   await release.promise;
+   return input;
+ };
+ const uploading={...send,requestId:randomUUID(),attachments:[{name:'pic.jpg',data:'eA=='}]};
+ const sending=post('/send',uploading).then(response=>response.statusCode);
+ await started.promise;
+ try{
+   assert.equal((await post('/stop',{id:randomUUID(),requestId:uploading.requestId})).statusCode,422);
+   assert.equal((await post('/stop',{id:send.id,requestId:uploading.requestId})).statusCode,200);
+ }finally{release.resolve()}
+ assert.equal(await sending,410);
+ await assert.rejects(access(join(turns.dir,'uploads',send.id,uploading.requestId)));
+ assert.equal((await get('/state')).json().chats.length,1);
+ assert.equal(runs.length,0);
+ const next={...send,requestId:randomUUID()};
+ assert.equal((await post('/send',next)).statusCode,200);
+ const first=turns.active.get(send.id)!;
+ finish();await first.completion;
+ const latest={...send,requestId:randomUUID()};
+ assert.equal((await post('/send',latest)).statusCode,200);
+ assert.equal((await post('/stop',{id:send.id,requestId:next.requestId})).statusCode,200);
+ assert.equal(turns.active.get(send.id)?.runId,latest.requestId);
+ assert.equal((await post('/stop',{id:send.id,requestId:latest.requestId})).statusCode,200);
+ assert.equal(turns.db.get(send.id)?.status,'stopped');
+ assert.equal((await post('/send',latest)).statusCode,200);
+ assert.equal(runs.length,2);
+});
+
+test('v1.1 requests survive migration, restart, cancelled submissions and deletion',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'dotchat-migrate-'));
+ const legacy={id:randomUUID(),requestId:randomUUID(),text:'legacy'};
+ const original=new DatabaseSync(join(root,'chat.sqlite'));
+ original.exec('CREATE TABLE requests(id TEXT PRIMARY KEY,chat TEXT NOT NULL)');
+ original.prepare('INSERT INTO requests VALUES(?,?)').run(legacy.requestId,legacy.id);
+ original.close();
+ let calls=0;
+ const engine:CodexEngine={
+   async run(_,emit){calls++;emit({type:'delta',text:'ok'})},async models(){return []},
+   async interrupt(){},async approve(){},async steer(){},async history(){return []},async read(){return []},close(){}
+ };
+ let service=await createApp(root,engine);
+ t.after(async()=>{await service.app.close();await rm(root,{recursive:true,force:true,maxRetries:3})});
+ const pair=await service.app.inject({method:'POST',url:'/pair',payload:{code:service.auth.issue()}});
+ const headers={authorization:'Bearer '+pair.json().token};
+ const post=(url:string,payload:object)=>service.app.inject({method:'POST',url,headers,payload});
+ const current={id:randomUUID(),requestId:randomUUID(),text:'new'};
+ const cancelled={id:randomUUID(),requestId:randomUUID(),text:'cancelled'};
+ assert.equal((await post('/send',legacy)).statusCode,200);
+ assert.equal((await post('/send',current)).statusCode,200);
+ await service.turns.active.get(current.id)?.completion;
+ assert.equal((await post('/stop',cancelled)).statusCode,200);
+ assert.equal(calls,1);
+ await service.app.close();
+ service=await createApp(root,engine);
+ assert.equal((await post('/send',current)).statusCode,200);
+ assert.equal((await post('/send',{...current,text:'changed'})).statusCode,422);
+ assert.equal((await post('/send',cancelled)).statusCode,410);
+ assert.equal((await post('/send',legacy)).statusCode,200);
+ assert.equal(service.turns.db.page(current.id).messages.length,2);
+ assert.equal((await post('/chat',{id:current.id,delete:true})).statusCode,200);
+ await service.app.close();
+ service=await createApp(root,engine);
+ assert.equal((await post('/send',current)).statusCode,200);
+ assert.equal(service.turns.db.list().length,1);
+ assert.equal(calls,1);
 });

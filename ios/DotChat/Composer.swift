@@ -11,6 +11,7 @@ struct Composer: View {
     let showProjects: () -> Void
     var requestPairing: (() -> Void)? = nil
     var focus: FocusState<Bool>.Binding
+    @Binding var systemInteraction: Bool
 
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -19,10 +20,22 @@ struct Composer: View {
     @State private var photos: [PhotosPickerItem] = []
     @State private var pickingFiles = false
     @State private var takingPhoto = false
+    @State private var requestingCamera = false
+    @State private var openingSettings = false
     @State private var cameraDenied = false
     @State private var pending: AttachmentImport?
     @State private var dictation = Dictation()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    private var interactingWithSystem: Bool {
+        pickingPhotos || pickingFiles || takingPhoto || requestingCamera || openingSettings ||
+        dictation.phase == .permission || pending != nil
+    }
+
+    private var showingVoice: Bool {
+        dictation.phase != .idle || (!store.presentingReply && store.draft.isEmpty && store.attachments.isEmpty)
+    }
 
     private var available: Int { AttachmentImport.maxCount - store.attachments.count }
     private var canSend: Bool {
@@ -31,37 +44,8 @@ struct Composer: View {
     }
 
     var body: some View {
-        GlassEffectContainer(spacing: 6) {
-                VStack(spacing: 0) {
-                    if !store.attachments.isEmpty || pending != nil {
-                        attachments
-                    }
-                    HStack(alignment: .bottom, spacing: 2) {
-                        addMenu
-                        TextField(store.current.id == "dots" ? "给 Dot 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
-                            .focused(focus)
-                            .textFieldStyle(.plain)
-                            .font(.body)
-                            .lineLimit(1...((verticalSize == .compact || typeSize.isAccessibilitySize) ? 2 : 6))
-                            .padding(.vertical, 10)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .padding(.leading, 1)
-                        if store.current.status == "running" && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty {
-                            Button("追加指令",systemImage:"arrow.turn.down.right") { store.steer() }
-                                .labelStyle(.iconOnly).buttonStyle(.plain)
-                                .frame(minWidth:44,minHeight:44)
-                                .disabled(!store.online || store.steering || pending != nil)
-                        }
-                        if dictation.phase != .idle || (!store.presentingReply && store.draft.isEmpty && store.attachments.isEmpty) {
-                            voiceControls
-                        } else { action }
-                    }
-                }
-                .padding(3)
-                .glassEffect(.regular, in: .rect(cornerRadius: 25))
-        }
-        .padding(.horizontal, focus.wrappedValue ? 12 : 18)
-        .padding(.vertical, 5)
+        inputBar
+        .onChange(of:interactingWithSystem) { _, value in systemInteraction = value }
         .onChange(of:store.requestedPhotos) {
             if available > 0 && pending == nil { pickingPhotos = true }
             else { store.error = "请先完成当前附件导入，或移除部分附件。" }
@@ -92,15 +76,28 @@ struct Composer: View {
         .alert("允许使用相机", isPresented: $cameraDenied) {
             Button("取消", role: .cancel) {}
             Button("打开设置") {
-                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    openingSettings = true
+                    openURL(url) { accepted in
+                        if !accepted { Task { @MainActor in openingSettings = false } }
+                    }
+                }
             }
         } message: {
             Text("要拍摄照片，请在设置中允许 DotChat 使用相机。")
         }
         .onChange(of: store.current.id) { pending = nil; dictation.cancel() }
-        .onChange(of: scenePhase) { _,p in if p == .background { dictation.cancel() } }
-        .onDisappear { dictation.cancel() }
-        .task(id: pending?.id) {
+        .onChange(of: scenePhase) { _,p in
+            if p == .background { dictation.cancel() }
+            if p == .active { openingSettings = false }
+        }
+        .onDisappear {
+            dictation.cancel()
+            if !takingPhoto && !pickingFiles && !pickingPhotos && !openingSettings {
+                systemInteraction = false
+            }
+        }
+        .task(id: ImportKey(job:pending?.id, owner:ObjectIdentifier(store))) {
             guard let job = pending else { return }
             do {
                 let files = try await job.read()
@@ -113,6 +110,48 @@ struct Composer: View {
             }
             pending = nil
         }
+    }
+
+    private var inputBar: some View {
+        GlassEffectContainer(spacing: 6) {
+            VStack(spacing: 0) {
+                if !store.attachments.isEmpty || pending != nil {
+                    attachments
+                }
+                HStack(alignment: .bottom, spacing: 2) {
+                    addMenu
+                    TextField(store.current.id == "dots" ? "给 Dot 发消息" : "询问 Codex", text: $store.draft, axis: .vertical)
+                        .focused(focus)
+                        .textFieldStyle(.plain)
+                        .font(.body)
+                        .lineLimit(1...((verticalSize == .compact || typeSize.isAccessibilitySize) ? 2 : 6))
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.leading, 1)
+                    if store.current.status == "running" && store.messages.last?.role == "assistant" &&
+                        store.deliveryFailure == nil && store.draft.contains(where: { !$0.isWhitespace }) && store.attachments.isEmpty {
+                        Button("追加指令",systemImage:"arrow.turn.down.right") { store.steer() }
+                            .labelStyle(.iconOnly).buttonStyle(.plain)
+                            .frame(minWidth:44,minHeight:44)
+                            .disabled(store.steering || pending != nil)
+                    }
+                    HStack(spacing:0) {
+                        if showingVoice { voiceControls }
+                        else { action.transition(.opacity) }
+                    }
+                    .animation(reduced ? nil : .spring(duration:0.2,bounce:0),value:showingVoice)
+                }
+            }
+            .padding(3)
+            .glassEffect(.regular, in: .rect(cornerRadius: 25))
+        }
+        .padding(.horizontal, typeSize.isAccessibilitySize ? 10 : 18)
+        .padding(.vertical, 5)
+    }
+
+    private struct ImportKey: Equatable {
+        let job: UUID?
+        let owner: ObjectIdentifier
     }
 
     private var addMenu: some View {
@@ -145,6 +184,17 @@ struct Composer: View {
         if dictation.phase != .idle {
             Button("取消听写",systemImage:"xmark") { dictation.cancel() }
                 .labelStyle(.iconOnly).buttonStyle(.plain).frame(minWidth:44,minHeight:44)
+        } else if !typeSize.isAccessibilitySize {
+            Button {
+                dictation.toggle(store)
+            } label: {
+                Image(systemName:"mic")
+                    .font(.title2.weight(.medium))
+                    .frame(width:44,height:44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("开始听写")
         }
         Button {
             dictation.toggle(store)
@@ -167,7 +217,9 @@ struct Composer: View {
     private var action: some View {
         let busy = store.presentingReply
         return Button {
-            if busy {
+            if store.deliveryFailure != nil {
+                store.cancelSend()
+            } else if busy {
                 store.stop()
             } else if store.api.token.isEmpty {
                 requestPairing?()
@@ -176,7 +228,7 @@ struct Composer: View {
                 store.send()
             }
         } label: {
-            Image(systemName: busy ? "stop.circle.fill" : "arrow.up.circle.fill")
+            Image(systemName: store.deliveryFailure != nil ? "xmark.circle.fill" : busy ? "stop.circle.fill" : "arrow.up.circle.fill")
                 .contentTransition(.symbolEffect(.replace))
                 .font(.largeTitle)
                 .foregroundStyle(.blue)
@@ -184,7 +236,7 @@ struct Composer: View {
                 .contentShape(Circle())
         }
         .buttonStyle(PressFeedback())
-        .accessibilityLabel(busy ? "停止生成" : "发送消息")
+        .accessibilityLabel(store.deliveryFailure != nil ? "取消发送" : busy ? "停止生成" : "发送消息")
         .disabled(!busy && !canSend)
     }
 
@@ -236,6 +288,8 @@ struct Composer: View {
             store.error = "此设备无法使用相机，请从照片中选择。"
             return
         }
+        requestingCamera = true
+        defer { requestingCamera = false }
         if await AVCaptureDevice.requestAccess(for: .video) {
             takingPhoto = true
         } else {

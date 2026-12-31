@@ -29,6 +29,11 @@ export class Database {
       CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, content TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS by_chat ON messages(chat,seq);
       CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,chat TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS request_uuid ON requests(id COLLATE NOCASE);
+      CREATE INDEX IF NOT EXISTS message_uuid ON messages(id COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS request_receipts(
+        id TEXT PRIMARY KEY REFERENCES requests(id), fingerprint TEXT
+      );
     `);
     if (!this.get('dots')) this.save(chat('dots','Dots'));
     for(const c of this.list()) {
@@ -66,8 +71,22 @@ export class Database {
   thread(id:string) { return this.db.prepare('SELECT thread FROM chats WHERE id=?').get(id)?.thread as string|undefined|null; }
   findThread(thread:string) { return this.db.prepare('SELECT id FROM chats WHERE thread=?').get(thread)?.id as string|undefined; }
   link(id:string,thread:string|null) { this.db.prepare('UPDATE chats SET thread=? WHERE id=?').run(thread,id); }
-  owner(request:string) { return this.db.prepare('SELECT chat FROM requests WHERE id=?').get(request)?.chat; }
-  claim(request:string,id:string) { this.db.prepare('INSERT INTO requests VALUES(?,?)').run(request,id); }
+  // Keep the original two-column requests table for rollback. A missing receipt
+  // is a legacy acceptance. An explicit NULL fingerprint is a pre-send stop.
+  receipt(request:string) {
+    const row=this.db.prepare(`SELECT r.chat, d.id AS detail, d.fingerprint
+      FROM requests r LEFT JOIN request_receipts d ON r.id=d.id
+      WHERE r.id=? COLLATE NOCASE`).get(request);
+    return row && {chat:String(row.chat), fingerprint:row.fingerprint, cancelled:row.detail!=null && row.fingerprint==null};
+  }
+  hasMessage(request:string) {
+    return !!this.db.prepare('SELECT 1 FROM messages WHERE id=? COLLATE NOCASE').get(request);
+  }
+  // Called inside the same transaction that creates the messages, before Codex runs.
+  claim(request:string,id:string,fingerprint:string|null) {
+    this.db.prepare('INSERT INTO requests(id,chat) VALUES(?,?)').run(request,id);
+    this.db.prepare('INSERT INTO request_receipts(id,fingerprint) VALUES(?,?)').run(request,fingerprint);
+  }
   put(id:string,m:Message) {
     this.db.prepare('INSERT INTO messages(id,chat,content) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET content=excluded.content WHERE chat=excluded.chat').run(m.id,id,JSON.stringify(m));
   }

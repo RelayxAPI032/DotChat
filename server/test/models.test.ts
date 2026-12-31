@@ -92,6 +92,32 @@ test('the relay allowlist remains accessible when the model service is unavailab
   assert.deepEqual(response.json(),[{id:'relay-B',efforts:[]},{id:'relay-A',efforts:[]}]);
 });
 
+test('simultaneous catalog refreshes share one lookup and retry after failure',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'dotchat-refresh-'));
+  const engine=codex();
+  let calls=0;
+  let release!:()=>void;
+  const pending=new Promise<void>(resolve=>{release=resolve});
+  engine.models=async()=>{
+    calls++;
+    await pending;
+    if(calls===1)throw Error('temporary failure');
+    return [{id:'test',efforts:['persistent']}];
+  };
+  const {app,auth}=await createApp(dir,engine,[],['test']);
+  t.after(async()=>{await app.close();await rm(dir,{recursive:true,force:true,maxRetries:5})});
+  const pair=await app.inject({method:'POST',url:'/pair',payload:{code:auth.issue()}});
+  const headers={authorization:'Bearer '+pair.json().token};
+  const get=async()=> (await app.inject({url:'/models',headers})).json();
+  const responses=Promise.all([get(),get(),get()]);
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  release();
+  for(const response of await responses)assert.deepEqual(response,[{id:'test',efforts:[]}]);
+  assert.equal(calls,1);
+  assert.deepEqual(await get(),[{id:'test',efforts:['persistent']}]);
+  assert.equal(calls,2);
+});
+
 test('fallback levels apply only to models lacking upstream capabilities',()=>{
   const catalog=modelCatalog([
     {model:'alpha',id:'label',isDefault:true,defaultReasoningEffort:'medium',supportedReasoningEfforts:['medium','max']},

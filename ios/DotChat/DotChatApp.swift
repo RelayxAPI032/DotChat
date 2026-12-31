@@ -1,26 +1,25 @@
 import SwiftUI
 
 @main struct DotChatApp: App {
-    @State private var store = Store(api: API.load() ?? API(url: URL(string: "https://example.invalid")!, token: ""))
+    @State private var store = Store(api: API(url: URL(string: "https://example.invalid")!, token: ""))
+    @State private var restoring = true
+    @State private var systemInteraction = false
+    @State private var resetOnReturn = false
+    @State private var homeGeneration = 0
     @AppStorage("appearance") private var appearance = "auto"
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
-            Home(store: store) { api in
-                let old = store
-                old.disconnect()
-                old.clearCache()
-                let fresh = Store(api: api ?? API(url: URL(string:"https://example.invalid")!,token:""))
-                if api != nil && old.api.token.isEmpty {
-                    if old.current.id == "dots" { fresh.current = Chat(id:"dots",title:"Dots") }
-                    fresh.draft = old.draft
-                    fresh.attachments = old.attachments
-                }
-                store = fresh
+            Home(store: store, restoring: restoring, systemInteraction: $systemInteraction) { api in
+                replaceDevice(api, restoringDevice: false)
             }
-            .id(ObjectIdentifier(store))
+            .id(homeGeneration)
             .preferredColorScheme(appearance == "auto" ? nil : (appearance == "light" ? .light : .dark))
-            .onAppear {
+            .task {
+                guard restoring else {
+                    if phase != .background { store.start() }
+                    return
+                }
                 #if DEBUG && targetEnvironment(simulator)
                 if CommandLine.arguments.contains("-smoke") {
                     Task { await SimulatorChecks.run() }
@@ -37,13 +36,52 @@ import SwiftUI
                     return
                 }
                 #endif
-                store.start()
+                let api = await Task.detached(priority:.userInitiated) { API.load() }.value
+                guard !Task.isCancelled, restoring else { return }
+                if let api { replaceDevice(api, restoringDevice: true) }
+                else if phase != .background { store.start() }
+                restoring = false
             }
             .onChange(of: phase) { _, p in
-                if p == .background { store.disconnect() }
+                if p == .background {
+                    resetOnReturn = !systemInteraction
+                    store.disconnect()
+                    return
+                }
+                // Returning from the background usually passes through inactive.
+                // A permission alert or Control Center alone never arms this reset.
+                if resetOnReturn {
+                    resetOnReturn = false
+                    store.openFreshChat()
+                    homeGeneration += 1
+                }
                 if p == .active { store.start() }
             }
         }
+    }
+
+    private func replaceDevice(_ api: API?, restoringDevice: Bool) {
+        let old = store
+        let fresh = Store(api: api ?? API(url: URL(string:"https://example.invalid")!,token:""))
+        if api != nil && old.api.token.isEmpty {
+            if old.current.id == "dots" {
+                fresh.current = Chat(id:"dots",title:"Dots")
+            } else {
+                fresh.current.id = old.current.id
+            }
+            fresh.draft = old.draft
+            fresh.attachments = old.attachments
+        }
+        old.disconnect()
+        if !restoringDevice {
+            restoring = false
+            systemInteraction = false
+            old.clearCache()
+            homeGeneration += 1
+        }
+        // During Keychain restoration keep the existing Home/TextField identity.
+        store = fresh
+        if phase != .background { fresh.start() }
     }
 }
 
@@ -70,11 +108,20 @@ private struct ScreenEdge: Shape {
 
 private struct Home: View {
     @Bindable var store: Store
+    let restoring: Bool
+    @Binding var systemInteraction: Bool
     let connect: (API?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var open = false
     @GestureState private var movement: CGFloat = 0
     @State private var panel: Panel?
+    @State private var deferredPanel: Panel?
+    private struct SendIntent {
+        let chatID: String
+        let text: String
+        let attachments: [Attachment]
+    }
+    @State private var deferredSend: SendIntent?
     @State private var loggingOut = false
     @State private var revoking = false
     @State private var revokeFailed = false
@@ -88,12 +135,31 @@ private struct Home: View {
         reveal(false)
         if target == .settings { chooseTab(.account); return }
         if target == .images { store.requestedPhotos += 1; return }
+        if restoring { deferredPanel = target; return }
         panel = unpaired ? .pair : target
+    }
+
+    private func requestPairing() {
+        if restoring {
+            deferredSend = SendIntent(chatID:store.current.id, text:store.draft, attachments:store.attachments)
+        } else { show(.pair) }
+    }
+
+    private func finishRestoration() {
+        defer { deferredPanel = nil; deferredSend = nil }
+        if let send = deferredSend, send.chatID == store.current.id,
+           send.text == store.draft, send.attachments == store.attachments {
+            if unpaired { show(.pair) }
+            else { editing = false; store.send() }
+        } else if let deferredPanel {
+            show(deferredPanel)
+        }
     }
     private enum Destination: Int, Hashable { case chats, assistant, account }
     @State private var tab: Destination = .chats
     @State private var previous: Chat?
     @Environment(\.verticalSizeClass) private var verticalSize
+    @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var editing: Bool
 
     private func chooseTab(_ next: Destination) {
@@ -175,6 +241,7 @@ private struct Home: View {
                 })
         }
         .onAppear { if dots { tab = .assistant } }
+        .onChange(of:restoring) { _, active in if !active { finishRestoration() } }
         .onChange(of:store.current.id) { _,id in
             if id == "dots" && tab == .chats { tab = .assistant }
             if id != "dots" && tab == .assistant { tab = .chats }
@@ -256,17 +323,32 @@ private struct Home: View {
             .onTapGesture { editing = false }
             .safeAreaInset(edge:.bottom,spacing:0) {
                 if assistant == dots {
-                    VStack(alignment:.leading,spacing:6) {
-                        if store.messages.isEmpty && store.draft.isEmpty && store.attachments.isEmpty && !store.current.busy && verticalSize != .compact {
+                    VStack(alignment:.leading,spacing:0) {
+                        // Reserve space only on an empty page. Fading while typing never moves the composer.
+                        if (assistant || store.current.updated == 0) && store.messages.isEmpty &&
+                            !store.current.busy && (verticalSize != .compact || !editing) {
                             suggestions(assistant)
+                                .opacity(showSuggestions ? 1 : 0)
+                                .allowsHitTesting(showSuggestions)
+                                .accessibilityHidden(!showSuggestions)
+                                .frame(maxHeight:showSuggestions ? nil : 0,alignment:.bottom)
+                                .clipped()
+                                .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:showSuggestions)
                         }
-                        Composer(store:store,showFiles:{show(.files)},showProjects:{show(.projects)},requestPairing:{show(.pair)},focus:$editing)
+                        Composer(store:store,showFiles:{show(.files)},showProjects:{show(.projects)},
+                                 requestPairing:requestPairing,focus:$editing,systemInteraction:$systemInteraction)
+                            .layoutPriority(1)
                     }
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { conversationToolbar(assistant) }
+            .toolbar(editing && assistant == dots ? .hidden : .automatic, for:.tabBar)
         }
+    }
+
+    private var showSuggestions: Bool {
+        store.draft.isEmpty && store.attachments.isEmpty
     }
 
     private var hasConversation: Bool {
@@ -297,7 +379,6 @@ private struct Home: View {
             ToolbarItem(placement:.topBarLeading) {
                 Menu { modelControls } label: {
                     HStack(spacing:4) {
-                        if !unpaired && !store.online { Image(systemName:"wifi.slash").font(.caption) }
                         Text(store.activeModel?.name ?? (store.current.model.isEmpty ? "Codex" : store.current.model))
                             .font(.headline).lineLimit(1).truncationMode(.middle)
                             .frame(maxWidth:147).fixedSize(horizontal:false,vertical:true)
@@ -340,26 +421,25 @@ private struct Home: View {
     }
 
     private func suggestions(_ assistant:Bool) -> some View {
-        VStack(alignment:.leading,spacing:2) {
+        VStack(alignment:.leading,spacing:3) {
             if assistant {
                 shortcut("记住我的偏好","brain"){ store.draft = "记住，我喜欢"; editing = true }
                 shortcut("安排定时任务","clock"){ store.draft = "每天上午九点"; editing = true }
                 shortcut("管理记忆与任务","slider.horizontal.3"){ show(.dots) }
             } else {
-                if unpaired { shortcut("连接我的服务器","qrcode.viewfinder"){ show(.pair) } }
-                else { shortcut("查看服务器文件","folder"){ show(.files) } }
+                shortcut("查看服务器文件","folder"){ show(.files) }
                 shortcut("撰写或编辑","pencil"){ store.draft = "帮我撰写"; editing = true }
-                if !unpaired { shortcut("选择项目","square.stack.3d.up"){ show(.projects) } }
+                shortcut("选择项目","square.stack.3d.up"){ show(.projects) }
             }
-        }.padding(.horizontal,26).padding(.bottom,4)
+        }.padding(.horizontal,26).padding(.bottom,8)
     }
     private func shortcut(_ title:String,_ icon:String,action:@escaping ()->Void) -> some View {
         Button(action:action) {
-            HStack(spacing:13) {
-                Image(systemName:icon).font(.title3).frame(width:22)
-                Text(title).font(.body)
+            HStack(spacing:12) {
+                Image(systemName:icon).font(.title3.weight(.medium)).frame(minWidth:22).accessibilityHidden(true)
+                Text(title).font(.body).multilineTextAlignment(.leading)
             }.frame(minHeight:44).contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundStyle(.secondary)
+        }.buttonStyle(.plain).foregroundStyle(contrast == .increased ? Color.primary : Color.secondary)
     }
 
     @ViewBuilder private var modelControls: some View {
@@ -376,9 +456,12 @@ private struct Home: View {
             Menu("推理强度") {
                 let model = store.activeModel
                 let levels = model?.efforts ?? []
-                Picker("推理强度",selection:$store.current.effort) {
+                Picker("推理强度",selection:Binding(get:{store.current.effort},set:{store.changeEffort($0)})) {
                     Text(model?.defaultEffort.map { "默认 · " + ModelOption.label($0) } ?? "默认").tag("")
                     ForEach(levels,id:\.self) { Text(ModelOption.label($0)).tag($0) }
+                    if !store.current.effort.isEmpty && !levels.contains(store.current.effort) {
+                        Text(ModelOption.label(store.current.effort)).tag(store.current.effort)
+                    }
                 }
                 if levels.isEmpty { Text("服务器未提供此模型的强度列表") }
             }
@@ -393,7 +476,7 @@ private struct Home: View {
             }
             Button(store.fetchingModels ? "正在获取模型…" : store.catalogUnavailable ? "重新获取模型" : "刷新模型",
                    systemImage:"arrow.clockwise") { store.reloadModels() }
-                .disabled(store.fetchingModels || !store.online)
+                .disabled(store.fetchingModels)
         }
     }
 
@@ -409,10 +492,12 @@ private struct Home: View {
                         }.pickerStyle(.segmented)
                     }
                     Section("服务器") {
-                        if unpaired { Button("配对服务器",systemImage:"qrcode.viewfinder") { panel = .pair } }
+                        if unpaired { Button("配对服务器",systemImage:"qrcode.viewfinder") { show(.pair) } }
                         else {
                             LabeledContent("地址",value:store.api.url.host ?? "")
-                            LabeledContent("状态",value:store.online ? "在线" : "连接中")
+                            if let issue = store.connectionIssue {
+                                Label(issue,systemImage:"exclamationmark.triangle").foregroundStyle(.secondary)
+                            } else if store.online { LabeledContent("实时同步",value:"已连接") }
                             if revoking { ProgressView("正在撤销设备授权") }
                             else { Button("解除配对",role:.destructive) { loggingOut = true } }
                         }
@@ -437,7 +522,7 @@ private struct Home: View {
                     Button("仅清除本机数据",role:.destructive){ resetDevice() }
                     Button("取消",role:.cancel){}
                 } message: { Text("请检查网络后重试。若仅清除本机数据，请在服务器上手动撤销此设备。") }
-                .confirmationDialog("解除设备配对并清除本机缓存？",isPresented:$loggingOut,titleVisibility:.visible) {
+                .confirmationDialog("解除设备配对并清除本机缓存、草稿和待发送消息？",isPresented:$loggingOut,titleVisibility:.visible) {
                     Button("解除配对",role:.destructive){
                         revoking = true
                         Task {

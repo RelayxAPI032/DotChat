@@ -105,7 +105,7 @@ struct ResponseActions: View {
                     Button("在新聊天中创建分支对话",systemImage:"arrow.triangle.branch") {
                         branching = true
                         Task { await store.branch(at:message); branching = false }
-                    }.disabled(branching || !store.online || store.current.busy)
+                    }.disabled(branching || store.api.token.isEmpty || store.current.busy)
                 } header: {
                     Text(Date(timeIntervalSince1970: Double(message.created) / 1000),format:.dateTime.month().day().hour().minute())
                 }

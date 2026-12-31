@@ -52,7 +52,7 @@ class Connection {
 
   async initialize(): Promise<void> {
     await this.call('initialize', {
-      clientInfo: { name: 'dotchat', title: 'DotChat', version: '1.0.0' },
+      clientInfo: { name: 'dotchat', title: 'DotChat', version: '1.2.0' },
       capabilities: { experimentalApi: false, requestAttestation: false },
     })
     this.send({ method: 'initialized' })
