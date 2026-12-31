@@ -442,6 +442,8 @@ private struct Home: View {
                                  requestPairing:requestPairing,focus:$editing,systemInteraction:$systemInteraction)
                             .layoutPriority(1)
                     }
+                    .padding(.bottom, editing ? 0 : 58)
+                    .animation(reduced ? nil : .snappy(duration: 0.22), value: editing)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -608,6 +610,7 @@ private struct Home: View {
                     }
                 }
             }
+                .contentMargins(.bottom, target == .settings ? 64 : 0, for: .scrollContent)
                 .navigationTitle(target == .settings ? "我的" : "项目")
                 .toolbar { if target == .projects { ToolbarItem(placement:.confirmationAction){ Button("完成"){panel = nil} } } }
                 .interactiveDismissDisabled(revoking)
