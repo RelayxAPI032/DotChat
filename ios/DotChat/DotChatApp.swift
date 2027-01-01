@@ -147,7 +147,7 @@ import UserNotifications
 }
 
 enum Panel: String, Identifiable {
-    case pair, settings, files, dots, reminders, phone, projects, history, images
+    case pair, settings, files, dots, reminders, phone, projects, history
     var id: String { rawValue }
 }
 
@@ -177,6 +177,8 @@ private struct Home: View {
     @State private var open = false
     @GestureState private var movement: CGFloat = 0
     @State private var panel: Panel?
+    @State private var page: SidebarPage?
+    @State private var afterPage: PageExit?
     @State private var deferredPanel: Panel?
     private struct SendIntent {
         let chatID: String
@@ -193,15 +195,92 @@ private struct Home: View {
     private func show(_ target: Panel) {
         reveal(false)
         if target == .settings { chooseTab(.account); return }
-        if target == .images {
-            if tab == .account { chooseTab(.chats) }
-            store.imageMode = true
-            store.requestedInput += 1
-            editing = true
-            return
-        }
         if restoring { deferredPanel = target; return }
         panel = unpaired && target != .reminders && target != .phone ? .pair : target
+    }
+
+    private enum PageExit {
+        case menu, chat, compose, panel(Panel), page(SidebarPage)
+    }
+
+    private func navigate(_ destination: SidebarPage) {
+        editing = false
+        reveal(false)
+        page = destination
+    }
+
+    private func leavePage(_ destination: PageExit) {
+        guard page != nil, afterPage == nil else { return }
+        afterPage = destination
+        page = nil
+    }
+
+    // Wait for UIKit to finish dismissing the cover before presenting a sheet
+    // or giving the underlying conversation's editor first responder status.
+    private func finishPage() {
+        let destination = afterPage
+        afterPage = nil
+        switch destination {
+        case .menu: reveal(true)
+        case .chat: break
+        case .compose: editing = true
+        case .panel(let target): show(target)
+        case .page(let destination): navigate(destination)
+        case nil: break
+        }
+        followShortcut()
+    }
+
+    @ViewBuilder private func sidebarContent(_ destination: SidebarPage) -> some View {
+        let menu: () -> Void = { leavePage(.menu) }
+        let pair: () -> Void = { leavePage(.panel(.pair)) }
+        switch destination {
+        case .images:
+            ImageStudio(store: store, menu: menu, finish: { leavePage(.chat) })
+        case .tasks:
+            ScheduledTasks(store: store, menu: menu, pair: pair)
+        case .library:
+            LibraryView(store: store, menu: menu, pair: pair, files: { leavePage(.panel(.files)) },
+                        chat: { leavePage(.chat) })
+        case .customize:
+            CustomizePage(store: store, menu: menu, plugins: { leavePage(.page(.explore)) }, pair: pair)
+        case .explore:
+            PluginCatalog(store: store, menu: menu, use: activatePlugin)
+        case .drafts:
+            SavedDraftsView(store: store, menu: menu, resume: { leavePage(.compose) })
+        }
+    }
+
+    private func showExtra(_ id: String) {
+        switch id {
+        case "tasks": navigate(.tasks)
+        case "reminders": show(.reminders)
+        case "phone": show(.phone)
+        default: break
+        }
+    }
+
+    private func activatePlugin(_ id: String) {
+        switch id {
+        case "pair": leavePage(.panel(.pair))
+        case "images": leavePage(.page(.images))
+        case "tasks": leavePage(.page(.tasks))
+        case "projects": leavePage(.panel(.projects))
+        case "files": leavePage(.panel(.files))
+        case "reminders": leavePage(.panel(.reminders))
+        case "phone": leavePage(.panel(.phone))
+        case "search", "thinking":
+            if store.imageMode { store.openFreshChat() }
+            if id == "search" { store.webSearchMode = true }
+            else { store.deepThinking = true }
+            leavePage(.compose)
+        default:
+            guard id.hasPrefix("remote:") else { return }
+            if store.imageMode { store.openFreshChat() }
+            let mention = String(id.dropFirst("remote:".count))
+            if !store.draft.hasPrefix(mention) { store.draft = mention + " " + store.draft }
+            leavePage(.compose)
+        }
     }
 
     private func requestPairing() {
@@ -293,14 +372,8 @@ private struct Home: View {
 
         private func tabItem(_ destination: Destination, _ asset: String, _ size: CGFloat, _ label: String) -> some View {
             Button { chooseTab(destination) } label: {
-                VStack(spacing: 1) {
-                    Image(asset).renderingMode(.template).resizable().scaledToFit()
-                        .frame(width: size, height: destination == .assistant ? 19 : size)
-                    if destination == .assistant {
-                        Text(verbatim: label).font(.caption2.weight(.semibold)).lineLimit(1)
-                            .minimumScaleFactor(0.8).frame(maxWidth: 63)
-                    }
-                }
+                Image(asset).renderingMode(.template).resizable().scaledToFit()
+                    .frame(width: size, height: size)
                     .foregroundStyle(activeBarTab == destination ? Color.primary : Color.secondary)
                     .frame(width: 72, height: 40)
                     .contentShape(Rectangle().inset(by: -2))
@@ -359,7 +432,7 @@ private struct Home: View {
             let width = max(1,min(370,geo.size.width * 0.795))
             let x = max(0,min(width,(open ? width : 0) + movement))
             ZStack(alignment:.leading) {
-                Sidebar(store:store, close:{ reveal(false) }, show:show)
+                Sidebar(store:store, close:{ reveal(false) }, show:show, navigate:navigate)
                     .frame(width:width)
                     .offset(x:(x-width)*0.22)
                     .allowsHitTesting(open)
@@ -436,13 +509,16 @@ private struct Home: View {
             if id == "dots" && tab == .chats { tab = .assistant }
             if id != "dots" && tab == .assistant { tab = .chats }
         }
-        .onChange(of:store.requestedInput) { editing = true }
+        .onChange(of:store.requestedInput) { if page == nil { editing = true } }
         .onChange(of:open) { _,value in if value { editing = false } }
         .sheet(item: $store.smsDraft) { draft in
             MessageComposer(draft: draft) { result in
                 store.smsDraft = nil
                 if let result { store.error = result }
             }.ignoresSafeArea()
+        }
+        .fullScreenCover(item: $page, onDismiss: finishPage) { destination in
+            sidebarContent(destination)
         }
         .sheet(item:$panel) { target in
             switch target {
@@ -458,7 +534,7 @@ private struct Home: View {
             case .phone: PhoneActions(store: store)
             case .history: ImportList(store:store)
             case .projects: projectOptions
-            case .settings, .images: EmptyView()
+            case .settings: EmptyView()
             }
         }
         #if DEBUG && targetEnvironment(simulator)
@@ -475,6 +551,25 @@ private struct Home: View {
             if CommandLine.arguments.contains("-previewPair") { panel = .pair }
             if CommandLine.arguments.contains("-previewPhone") { panel = .phone }
             if CommandLine.arguments.contains("-previewReminders") { panel = .reminders }
+            for destination in SidebarPage.allCases where CommandLine.arguments.contains("-preview" + destination.rawValue) {
+                navigate(destination)
+            }
+            if CommandLine.arguments.contains("-previewTemplates") { navigate(.images) }
+            if CommandLine.arguments.contains("-previewDotsKeyboard") {
+                chooseTab(.assistant)
+                let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+                store.messages = (0..<36).map { index in
+                    let user = index.isMultiple(of: 2)
+                    return Message(id: "turn-\(index)", role: user ? "user" : "assistant",
+                                   text: user ? "第 \(index / 2 + 1) 天的计划是什么？" : "上午整理资料，下午留出半小时复盘。", created: now - Int64(36 - index) * 60_000)
+                }
+                Task {
+                    try? await Task.sleep(for: .milliseconds(650))
+                    editing = true
+                    try? await Task.sleep(for: .milliseconds(650))
+                    store.draft = "把下午的复盘改到三点。\n再帮我安排半小时散步吧。"
+                }
+            }
             if CommandLine.arguments.contains("-previewDots") {
                 chooseTab(.assistant)
                 let now = Int64(Date.now.timeIntervalSince1970 * 1000)
@@ -524,7 +619,7 @@ private struct Home: View {
     }
 
     private func followShortcut() {
-        guard !restoring, let destination = DotRoute.shared.request else { return }
+        guard page == nil, !restoring, let destination = DotRoute.shared.request else { return }
         DotRoute.shared.request = nil
         open = false
         chooseTab(.assistant)
@@ -551,7 +646,8 @@ private struct Home: View {
                                 .clipped()
                                 .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:visible)
                         }
-                        Composer(store:store, active:tab != .account && !open, showFiles:{show(.files)},showProjects:{show(.projects)},
+                        Composer(store:store, active:tab != .account && !open && page == nil, showFiles:{show(.files)},showProjects:{show(.projects)},
+                                 showCatalog: { navigate(.explore) }, showExtra: showExtra,
                                  showSettings: { show(.settings); store.requestedImageSettings += 1 },
                                  requestPairing:requestPairing,focus:$editing,systemInteraction:$systemInteraction)
                             .layoutPriority(1)
@@ -634,7 +730,7 @@ private struct Home: View {
                 shortcut("安排定时任务","clock"){ store.draft = "每天上午九点"; editing = true }
                 shortcut("管理记忆与任务","slider.horizontal.3"){ show(.dots) }
             } else {
-                shortcut("创建图像","photo.badge.plus"){ show(.images) }
+                shortcut("创建图像","photo.badge.plus"){ store.imageMode = true; editing = true }
                 shortcut("撰写或编辑","pencil"){ store.draft = "帮我撰写"; editing = true }
                 shortcut("选择项目","square.stack.3d.up"){ show(.projects) }
             }

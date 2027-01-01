@@ -58,23 +58,70 @@ private extension API {
 struct DotsSettings: View {
     let api: API
     @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack { DotsPane(api: api, page: .settings(close: { dismiss() })) }
+    }
+}
+
+struct ScheduledTasks: View {
+    let store: Store
+    let menu: () -> Void
+    let pair: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            DotsPane(api: store.api, page: .tasks(name: store.dotName, menu: menu, pair: pair))
+                .id(ObjectIdentifier(store))
+        }
+    }
+}
+
+struct DotProfilePage: View {
+    let store: Store
+    let memory: Bool
+
+    var body: some View {
+        DotsPane(api: store.api, page: .profile(store: store, memory: memory))
+            .id(ObjectIdentifier(store))
+    }
+}
+
+// These destinations use the same server snapshot, revision checks and editors.
+private struct DotsPane: View {
+    enum Page {
+        case settings(close: () -> Void)
+        case tasks(name: String, menu: () -> Void, pair: () -> Void)
+        case profile(store: Store, memory: Bool)
+
+        var title: String {
+            switch self {
+            case .settings: "Dots 设置"
+            case .tasks: ""
+            case .profile(_, let memory): memory ? "记忆" : "个性"
+            }
+        }
+    }
+
+    let api: API
+    let page: Page
     @Environment(\.scenePhase) private var scenePhase
     @State private var configuration: DotsConfiguration?
     @State private var editor: Editor?
     @State private var deleting: DotsTask?
-    @State private var forgetting = false
+    @State private var forgetRevision: Int?
     @State private var changingID: String?
     @State private var requestID = UUID()
     @State private var failure: String?
 
     private enum Editor: Identifiable {
         case profile(DotsProfile)
-        case task(DotsTask?, String)
+        case task(DotsTask?, String, ScheduleTemplate? = nil)
 
         var id: String {
             switch self {
             case .profile: "profile"
-            case .task(let task, _): task?.id ?? "new"
+            case .task(let task, _, let template): task?.id ?? template?.id ?? "new"
             }
         }
     }
@@ -83,54 +130,58 @@ struct DotsSettings: View {
         configuration?.tasks.contains { $0.lastStatus == "运行中" } == true
     }
 
+    private var refreshAt: Int64? {
+        guard scenePhase == .active, editor == nil, changingID == nil, failure == nil else { return nil }
+        if running { return 0 }
+        guard case .tasks = page else { return nil }
+        return configuration?.tasks.lazy.filter(\.enabled).map(\.nextRun).min()
+    }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if let configuration {
-                    settings(configuration)
-                        .refreshable { await reload() }
-                } else if let failure {
-                    ContentUnavailableView {
-                        Label("无法载入 Dots 设置", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(failure)
-                    } actions: {
-                        Button("重试") { Task { await reload() } }
-                    }
-                } else {
-                    ProgressView("正在载入设置…")
-                }
-            }
-            .navigationTitle("Dots 设置")
-            .alert("清除 Dots 记忆？", isPresented: $forgetting) {
+        content
+            .navigationTitle(page.title)
+            .alert("清除全部记忆？", isPresented: Binding(
+                get: { forgetRevision != nil }, set: { if !$0 { forgetRevision = nil } }
+            ), presenting: forgetRevision) { version in
                 Button("取消",role:.cancel) {}
                 Button("清除记忆",role:.destructive) {
-                    guard let version = configuration?.profile.revision else { return }
-                    changingID = "forget"
-                    Task {
-                        defer { changingID = nil }
-                        do {
-                            try await api.saveDots("/dots/forget", ["revision":version])
-                            changingID = nil
-                            await reload()
-                        } catch { failure = error.localizedDescription }
-                    }
+                    clearMemory(revision: version)
                 }
-            } message: {
+            } message: { _ in
                 Text("长期记忆、每日记忆和近期摘要将被删除。后续回复会使用新的 Codex 上下文。保留聊天记录、Codex 原线程、角色、偏好与定时任务。")
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭", systemImage: "xmark") { dismiss() }
+                if case .settings(let close) = page {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭", systemImage: "xmark", action: close)
+                    }
+                }
+                if case .tasks(_, let menu, _) = page {
+                    ToolbarItem(placement: .topBarLeading) { SidebarMenuButton(action: menu) }
+                }
+                if case .profile = page {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("编辑") {
+                            if let configuration { editor = .profile(configuration.profile) }
+                        }
+                        .disabled(configuration == nil || changingID != nil)
+                    }
                 }
             }
             .sheet(item: $editor, onDismiss: { Task { await reload() } }) { item in
                 switch item {
                 case .profile(let profile):
-                    ProfileEditor(api: api, initial: profile)
-                case .task(let task, let timezone):
-                    ScheduleEditor(api: api, task: task, timezone: timezone)
+                    if case let .profile(store, memory) = page {
+                        ProfileEditor(api: api, initial: profile, memory: memory) {
+                            store.synchronize()
+                            Task { await store.refreshLegacyDotZone() }
+                        }
+                    } else {
+                        ProfileEditor(api: api, initial: profile)
+                    }
+                case .task(let task, let timezone, let template):
+                    ScheduleEditor(api: api, task: task, timezone: timezone, template: template)
                 }
             }
             .confirmationDialog("删除定时任务？", isPresented: Binding(
@@ -144,12 +195,123 @@ struct DotsSettings: View {
             .task(id: scenePhase) {
                 if scenePhase == .active { await reload() }
             }
-            .task(id: running && scenePhase == .active && editor == nil && failure == nil) {
-                while running && scenePhase == .active && editor == nil && failure == nil {
-                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            .task(id: refreshAt) {
+                while let next = refreshAt, !Task.isCancelled {
+                    // The server claims due tasks on its five-second tick.
+                    let due = Date(timeIntervalSince1970: Double(next) / 1000)
+                    let delay = min(86_400, max(5, due.timeIntervalSinceNow + 5))
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    guard !Task.isCancelled, refreshAt == next else { return }
                     await reload()
                 }
             }
+    }
+
+    private func clearMemory(revision: Int) {
+        guard changingID == nil else { return }
+        changingID = "forget"
+        requestID = UUID()
+        Task {
+            do {
+                try await api.saveDots("/dots/forget", ["revision": revision])
+                configuration = nil
+                changingID = nil
+                await reload()
+            } catch {
+                changingID = nil
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if case let .tasks(name, _, pair) = page {
+            ScheduleGallery(name: name, hasTasks: configuration?.tasks.isEmpty == false,
+                            creationEnabled: api.token.isEmpty || (configuration != nil && changingID == nil)) { template in
+                guard !api.token.isEmpty else { pair(); return }
+                if let configuration {
+                    editor = .task(nil, configuration.profile.timezone, template)
+                }
+            } existing: {
+                if let failure {
+                    reloadNotice(failure)
+                } else if configuration == nil && !api.token.isEmpty {
+                    ProgressView("正在载入任务…")
+                }
+                if let configuration, !configuration.tasks.isEmpty {
+                    ForEach(configuration.tasks) { task in
+                        taskRow(task)
+                            .padding(16)
+                            .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 24))
+                            .disabled(changingID != nil)
+                    }
+                }
+            }
+            .refreshable { await reload() }
+        } else if let configuration {
+            if case let .profile(_, memory) = page {
+                profileSummary(configuration.profile, memory: memory)
+                    .refreshable { await reload() }
+            } else {
+                settings(configuration)
+                    .refreshable { await reload() }
+            }
+        } else if let failure {
+            ContentUnavailableView {
+                Label("无法载入\(page.title)", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(failure)
+            } actions: {
+                Button("重试") { Task { await reload() } }
+            }
+        } else {
+            ProgressView("正在载入设置…")
+        }
+    }
+
+    private func reloadNotice(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(message, systemImage: "exclamationmark.triangle")
+            Button("刷新") { Task { await reload() } }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func profileSummary(_ profile: DotsProfile, memory: Bool) -> some View {
+        List {
+            if let failure { reloadNotice(failure) }
+            if memory {
+                Section {
+                    profileText(profile.memory, empty: "还没有长期记忆。点按“编辑”添加希望记住的内容。")
+                } header: {
+                    Text("长期记忆")
+                } footer: {
+                    Text("编辑仅影响长期记忆。清除全部记忆还会删除每日记忆和近期摘要。")
+                }
+                Section {
+                    Button("清除全部记忆", role: .destructive) { forgetRevision = profile.revision }
+                        .disabled(running)
+                    if running { Text("请等待定时任务结束后再清除记忆。").foregroundStyle(.secondary) }
+                }
+            } else {
+                Section {
+                    LabeledContent("助手名称", value: profile.name ?? "Dot")
+                    LabeledContent("默认时区", value: profile.timezone)
+                }
+                Section("角色与回答方式") { profileText(profile.role, empty: "尚未设置角色") }
+                Section("个人偏好") { profileText(profile.user, empty: "可在编辑中填写称呼、语言和工作习惯。") }
+            }
+        }
+        .disabled(changingID != nil)
+        .privacySensitive()
+        .overlay { if changingID != nil { ProgressView("正在清除记忆…") } }
+    }
+
+    @ViewBuilder private func profileText(_ value: String, empty: String) -> some View {
+        if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text(empty).foregroundStyle(.secondary)
+        } else {
+            Text(verbatim: value).textSelection(.enabled)
         }
     }
 
@@ -182,7 +344,7 @@ struct DotsSettings: View {
                 Text("任务由服务器按指定时区运行，结果会发到 Dots 对话中。")
             }
             Section {
-                Button("清除 Dots 记忆", role:.destructive) { forgetting = true }
+                Button("清除 Dots 记忆", role:.destructive) { forgetRevision = data.profile.revision }
                     .disabled(running)
             }
         }
@@ -234,6 +396,7 @@ struct DotsSettings: View {
     }
 
     private func reload() async {
+        if case .tasks = page, api.token.isEmpty { return }
         guard changingID == nil else { return }
         let id = UUID()
         requestID = id
@@ -330,11 +493,16 @@ private struct DotsEditor<Content: View>: View {
 private struct ProfileEditor: View {
     let api: API
     let initial: DotsProfile
+    // nil presents the complete editor in Dot settings.
+    let memory: Bool?
+    let saved: @MainActor () -> Void
     @State private var draft: DotsProfile
 
-    init(api: API, initial: DotsProfile) {
+    init(api: API, initial: DotsProfile, memory: Bool? = nil, saved: @escaping @MainActor () -> Void = {}) {
         self.api = api
         self.initial = initial
+        self.memory = memory
+        self.saved = saved
         _draft = State(initialValue: initial)
     }
 
@@ -347,21 +515,28 @@ private struct ProfileEditor: View {
     }
 
     var body: some View {
-        DotsEditor(title: "个性化", dirty: draft != initial, valid: valid) {
+        DotsEditor(title: memory == true ? "编辑记忆" : "个性化", dirty: draft != initial, valid: valid) {
             try await api.saveDots("/dots/profile", draft)
+            saved()
         } content: {
-            Section {
-                TextField("Dot 名称", text: Binding(get: { draft.name ?? "Dot" }, set: { draft.name = $0 }))
-            } header: { Text("Dot 名称") } footer: { Text("请输入 1 至 24 个字符。") }
-            DotsField("Dots 的角色", hint: "希望 Dots 如何回答？", text: $draft.role, limit: 6000)
-            DotsField("个人偏好", hint: "称呼、语言和工作习惯", text: $draft.user, limit: 4000)
-            DotsField("长期记忆", hint: "希望 Dots 记住的内容", text: $draft.memory, limit: 16000)
-            Section {
-                DotsTimeZone(selection: $draft.timezone)
-            } header: {
-                Text("默认时区")
-            } footer: {
-                Text("Dot 对话时间和新建任务使用此时区。已有任务和 iPhone 提醒保留原来的时区。")
+            if memory != true {
+                Section {
+                    TextField("Dot 名称", text: Binding(get: { draft.name ?? "Dot" }, set: { draft.name = $0 }))
+                } header: { Text("Dot 名称") } footer: { Text("请输入 1 至 24 个字符。") }
+                DotsField("Dots 的角色", hint: "希望 Dots 如何回答？", text: $draft.role, limit: 6000)
+                DotsField("个人偏好", hint: "称呼、语言和工作习惯", text: $draft.user, limit: 4000)
+            }
+            if memory != false {
+                DotsField("长期记忆", hint: "希望 Dots 记住的内容", text: $draft.memory, limit: 16000)
+            }
+            if memory != true {
+                Section {
+                    DotsTimeZone(selection: $draft.timezone)
+                } header: {
+                    Text("默认时区")
+                } footer: {
+                    Text("Dot 对话时间和新建任务使用此时区。已有任务和 iPhone 提醒保留原来的时区。")
+                }
             }
         }
         .privacySensitive()
@@ -498,13 +673,13 @@ private struct ScheduleEditor: View {
     @State private var schedule: Schedule
     @State private var zone: String
 
-    init(api: API, task: DotsTask?, timezone: String) {
+    init(api: API, task: DotsTask?, timezone: String, template: ScheduleTemplate? = nil) {
         self.api = api
         self.task = task
         defaultZone = timezone
-        _title = State(initialValue: task?.title ?? "")
-        _prompt = State(initialValue: task?.prompt ?? "")
-        _schedule = State(initialValue: Schedule(task?.cron ?? "0 9 * * *"))
+        _title = State(initialValue: task?.title ?? template?.title ?? "")
+        _prompt = State(initialValue: task?.prompt ?? template?.prompt ?? "")
+        _schedule = State(initialValue: Schedule(task?.cron ?? template?.cron ?? "0 9 * * *"))
         _zone = State(initialValue: timezone)
     }
 
@@ -566,6 +741,8 @@ private struct ScheduleEditor: View {
                 }
                 if task?.enabled == false {
                     Text("保存后任务仍会暂停。")
+                } else if task == nil {
+                    Text("保存后，服务器会按所选时区运行任务，结果会发到助手对话中。")
                 }
             }
         }

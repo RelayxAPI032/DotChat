@@ -287,6 +287,16 @@ private nonisolated final class SpeechBridge: @unchecked Sendable {
     }
 }
 
+@MainActor protocol DictationDraft: AnyObject {
+    var dictationID: String { get }
+    var draft: String { get set }
+    var error: String? { get set }
+}
+
+extension Store: DictationDraft {
+    var dictationID: String { current.id }
+}
+
 @MainActor @Observable final class Dictation {
     enum Phase { case idle, permission, recording, transcribing }
     enum Feedback { case started, stopped, success, error, cancelled }
@@ -310,11 +320,11 @@ private nonisolated final class SpeechBridge: @unchecked Sendable {
         return baseDraft + separator + visible
     }
 
-    func begin(_ store: Store, reduced: Bool) {
+    func begin(_ store: any DictationDraft, reduced: Bool) {
         guard phase == .idle else { return }
         self.reduced = reduced
         baseDraft = store.draft
-        owner = store.current.id
+        owner = store.dictationID
         phase = .permission
         feedback = nil
         listener = Task {
@@ -352,7 +362,7 @@ private nonisolated final class SpeechBridge: @unchecked Sendable {
         }
     }
 
-    func finish(_ store: Store) {
+    func finish(_ store: any DictationDraft) {
         guard phase == .recording, ownsDraft(store) else { return }
         phase = .transcribing
         feedback = .stopped
@@ -371,15 +381,15 @@ private nonisolated final class SpeechBridge: @unchecked Sendable {
     }
 
     // Keep user edits, device replacement and a different conversation out of this session.
-    private func ownsDraft(_ store: Store) -> Bool {
-        guard owner == store.current.id, store.draft == displayedDraft else {
+    private func ownsDraft(_ store: any DictationDraft) -> Bool {
+        guard owner == store.dictationID, store.draft == displayedDraft else {
             cancel()
             return false
         }
         return true
     }
 
-    private func reconcile(_ text: String, in store: Store) {
+    private func reconcile(_ text: String, in store: any DictationDraft) {
         target = text
         // Correct the already visible range in place, even for an early homophone.
         // Only newly spoken Characters should type out again.
@@ -394,7 +404,7 @@ private nonisolated final class SpeechBridge: @unchecked Sendable {
         }
     }
 
-    private func reveal(_ store: Store) {
+    private func reveal(_ store: any DictationDraft) {
         guard pacer == nil else { return }
         pacer = Task {
             let clock = ContinuousClock()
@@ -418,7 +428,7 @@ private nonisolated final class SpeechBridge: @unchecked Sendable {
         }
     }
 
-    private func fail(_ store: Store, _ message: String) {
+    private func fail(_ store: any DictationDraft, _ message: String) {
         if !target.isEmpty {
             visible = target
             store.draft = displayedDraft
@@ -427,9 +437,9 @@ private nonisolated final class SpeechBridge: @unchecked Sendable {
         store.error = message
     }
 
-    func cancel(restoring store: Store? = nil) {
+    func cancel(restoring store: (any DictationDraft)? = nil) {
         guard phase != .idle else { return }
-        if let store, store.current.id == owner, store.draft == displayedDraft, store.draft != baseDraft {
+        if let store, store.dictationID == owner, store.draft == displayedDraft, store.draft != baseDraft {
             store.draft = baseDraft
         }
         reset(.cancelled)

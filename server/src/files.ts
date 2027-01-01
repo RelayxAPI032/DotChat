@@ -132,6 +132,11 @@ async function read(file: string): Promise<Buffer> {
   }
 }
 
+// Library references must go through the same descriptor-pinned read as /file.
+export function readProjectFile(project: Project, path: string): Promise<Buffer> {
+  return withinParent(project, path, read);
+}
+
 async function list(project: Project, path = ''): Promise<FileEntry[]> {
   return directory(project, parts(path, true), async dir => {
     const entries: FileEntry[] = [];
@@ -261,7 +266,7 @@ export function fileRoutes(app: FastifyInstance, projects: Project[]): void {
   });
   app.get<{ Querystring: FileQuery }>('/file', async (request, reply) => {
     const { query } = request;
-    const bytes = await respond(() => withinParent(lookup(query), query.path, read));
+    const bytes = await respond(() => readProjectFile(lookup(query), query.path));
     return reply.header('Cache-Control', 'no-store').header('X-Content-Type-Options', 'nosniff')
       .type('application/octet-stream').send(bytes);
   });

@@ -123,12 +123,18 @@ jobs:
             sleep 3
             xcrun simctl io "$device" screenshot "build/Screenshots/chat-$mode.png"
           done
-          for screen in Sidebar Pair Dots Settings Waiting ImageEdit Phone Reminders; do
-            xcrun simctl ui "$device" appearance light
-            xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+          for screen in Sidebar Pair Dots Settings Waiting ImageEdit Phone Reminders DotsKeyboard Images Templates Tasks Library Customize Explore; do
+            case "$screen" in
+              Images|Templates|Tasks|Library|Customize|Explore) mode=dark ;;
+              *) mode=light ;;
+            esac
+            xcrun simctl ui "$device" appearance "$mode"
+            launch=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
             sleep 4
+            kill -0 "${launch##* }"
             xcrun simctl io "$device" screenshot "build/Screenshots/$screen.png"
           done
+          xcrun simctl ui "$device" appearance light
           xcrun simctl launch --terminate-running-process "$device" "$bundle" -previewFlow -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
           frame=0
           for delay in 2 2 4; do

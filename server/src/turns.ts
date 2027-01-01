@@ -28,6 +28,10 @@ export function attachedMessage(role:string,text:string,id:string,attachments:Se
   m.files=attachments.map(a=>a.name);
   m.media=attachments.flatMap((a,index)=>imageFile.test(a.path??a.name)
     ? [{index,name:a.name,kind:'image' as const,...(a.path?{projectId,path:a.path}:{})}] : []);
+  // Non-image project references have no uploaded copy. Retain their original
+  // project even if the conversation later switches workspaces.
+  const refs=attachments.flatMap((a,index)=>a.path&&!imageFile.test(a.path)?[{index,projectId,path:a.path}]:[]);
+  if(refs.length)m.projectFiles=refs;
   return m;
 }
 function trailingImageTurns(history:Message[]) {

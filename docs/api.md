@@ -2,6 +2,7 @@
 HTTPS JSON. Authorization Bearer device token except GET /health, POST /pair {code} -> {token}. POST /logout returns Ack {ok:true}. Errors include message.
 All timestamps are integer milliseconds. All ids strings. Swift records in ios/DotChat/Models.swift mirror these objects.
 - GET /state -> {projects:[Project],chats:[Chat],seq:Int} includes fixed id "dots".
+- GET /plugins -> [{id:string,name:string,description:string,isAccessible:Bool,isEnabled:Bool,installUrl?:string}]. Requires device authorization. This read-only directory reflects the Linux user's Codex app/list, up to ten pages of 100 entries, deduplicated by ID. A connector needs both flags to be available. The optional installation link is restricted to HTTPS on chatgpt.com without credentials, custom ports, query parameters or fragments. No server-side installation, OAuth or configuration changes occur. Unavailable engines return 501, lookup failures and timeouts return 503. A successful empty directory returns [].
 - GET /models -> [{id:string,efforts:string[],isDefault?:boolean,defaultEffort?:string,displayName?:string}]. Only the first two fields are required. Preserve all effort IDs as returned, in catalog order. An empty list means the server has no advertised levels for this model. Use the empty string to let Codex inherit an unspecified model or effort. Send IDs, never display labels. Codex reads the provider and any model_catalog_json itself. The server reads only the model defaults from config/read and the public picker fields of model/list.
 - DOTCHAT_MODELS optionally limits the picker to comma-separated model IDs in the configured order. If a relay model lacks catalog metadata, set DOTCHAT_MODEL_EFFORTS='{"relay-a":["low","high"],"relay-b":["medium"]}' in the service environment, using only levels the relay actually supports. These arrays are fallback values only. They never extend a nonempty catalog list or expand the allowlist. Restart after changing environment variables.
 - GET /messages?id=chatId&before=optionalMessageId -> {messages:[Message],more:Bool,seq:Int,historyRevision?:Int} ascending, latest 50.
@@ -125,3 +126,40 @@ files return 404, invalid queries 400 and missing authorization 401. Responses a
 12 MiB, use image/jpeg, image/png, image/webp, image/gif, image/heic, image/heif or
 application/octet-stream, and include Cache-Control private, max-age=86400 and
 X-Content-Type-Options nosniff.
+
+## Library
+
+Library requests require the same paired device authorization as chat. Paired
+devices share one library. All responses use `Cache-Control: no-store`.
+
+- `GET /library?filter=recommended&q=…&cursor=…` returns
+  `{items:[{id,name,title,created,image,favorite,chatId?}],next?}`.
+  IDs, names, titles, optional source chat IDs and the opaque next cursor are
+  strings. Both image and favorite are booleans. Creation time is in Unix
+  milliseconds. All query parameters are optional. Filters are `recommended`
+  (default, most recently added or starred), `favorites`, `images`, and `all`
+  (newest first for the latter three). Search accepts up to 150 UTF-16 code
+  units and matches literal substrings in file names, displayed titles and conversation titles,
+  ignoring ASCII case. Pages contain up to 30 items. Reuse `next` as `cursor`
+  with the same search and filter until omitted. Refresh to reflect changes
+  made from other devices.
+- `GET /library/file?id=…` returns up to 12 MiB of raw bytes with
+  `Content-Type: application/octet-stream` and `X-Content-Type-Options: nosniff`.
+  Only an item ID is accepted. Stored project references are resolved against
+  the current project allowlist and file protections on every read. Existing
+  image references use Message.media. New non-image project attachments carry
+  optional Message.projectFiles entries `{index,projectId,path}` using the same
+  zero-based positions in Message.files. Older references lacking a stored path
+  have no downloadable copy and return 404. A missing project returns 403.
+- `POST /library` returns Ack for one of three JSON payloads.
+  `{action:"upload",name,data}` adds a standalone file with canonical Base64
+  data up to 12 MiB decoded. The name follows /send rules with no surrounding
+  whitespace or control characters. Each upload creates a separate item.
+  `{action:"favorite",id,favorite:Bool}` sets or clears a star.
+  `{action:"remove",id}` permanently deletes a standalone upload or hides a
+  chat item while retaining its source message and file. Repeated removal
+  succeeds. Hidden or deleted items return 404 on reads and favorite changes.
+
+Existing and future message attachments are indexed in chat.sqlite without
+duplicating file bytes. Deleting a source chat or Dot message removes associated
+library entries, including favorites. Standalone uploads remain until removed.

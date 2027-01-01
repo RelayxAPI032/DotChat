@@ -10,6 +10,9 @@ struct Composer: View {
     let active: Bool
     let showFiles: () -> Void
     let showProjects: () -> Void
+    let showCatalog: () -> Void
+    let showExtra: (String) -> Void
+    @AppStorage(PluginCatalog.key) private var savedPlugins = PluginCatalog.defaults
     let showSettings: () -> Void
     var requestPairing: (() -> Void)? = nil
     var focus: Binding<Bool>
@@ -366,28 +369,52 @@ struct Composer: View {
     }
 
     private var pluginItems: some View {
-        VStack(spacing: 2) {
-            plugin("创建图像", "photo.fill", tint: .blue, selected: store.imageMode) {
-                store.imageMode = true
-                focus.wrappedValue = true
+        let installed = Set(savedPlugins.split(separator: ",").map(String.init))
+        return VStack(spacing: 2) {
+            if installed.contains("images") {
+                plugin("创建图像", "photo.fill", tint: .blue, selected: store.imageMode) {
+                    store.imageMode = true
+                    focus.wrappedValue = true
+                }
             }
             if store.current.id != "dots" {
-                plugin("服务器文件", "server.rack", tint: .indigo, disabled: available <= 0 || pending != nil) {
-                    focus.wrappedValue = false
-                    showFiles()
+                if installed.contains("files") {
+                    plugin("服务器文件", "server.rack", tint: .indigo, disabled: available <= 0 || pending != nil) {
+                        focus.wrappedValue = false
+                        showFiles()
+                    }
                 }
-                plugin("选择项目", "folder.fill", tint: .orange) {
-                    focus.wrappedValue = false
-                    showProjects()
+                if installed.contains("projects") {
+                    plugin("选择项目", "folder.fill", tint: .orange) {
+                        focus.wrappedValue = false
+                        showProjects()
+                    }
                 }
             }
-            plugin("深入思考", "brain", tint: .purple, selected: store.deepThinking) {
-                store.deepThinking.toggle()
-                focus.wrappedValue = true
+            if installed.contains("thinking") {
+                plugin("深入思考", "brain", tint: .purple, selected: store.deepThinking) {
+                    store.deepThinking.toggle()
+                    focus.wrappedValue = true
+                }
             }
-            plugin("搜索", "globe", tint: .teal, selected: store.webSearchMode) {
-                store.webSearchMode.toggle()
-                focus.wrappedValue = true
+            if installed.contains("search") {
+                plugin("搜索", "globe", tint: .teal, selected: store.webSearchMode) {
+                    store.webSearchMode.toggle()
+                    focus.wrappedValue = true
+                }
+            }
+            if installed.contains("tasks") {
+                plugin("定时任务", "clock.fill", tint: .blue) { focus.wrappedValue = false; showExtra("tasks") }
+            }
+            if installed.contains("reminders") {
+                plugin("iPhone 提醒", "bell.fill", tint: .orange) { focus.wrappedValue = false; showExtra("reminders") }
+            }
+            if installed.contains("phone") {
+                plugin("iPhone 操作", "iphone", tint: .mint) { focus.wrappedValue = false; showExtra("phone") }
+            }
+            plugin("探索插件", "square.grid.2x2", tint: .blue) {
+                focus.wrappedValue = false
+                showCatalog()
             }
         }
         .padding(9)
@@ -700,7 +727,7 @@ private struct ImageQuickOptions: View {
     }
 }
 
-private struct AttachmentImport: Sendable {
+struct AttachmentImport: Sendable {
     enum Item: Sendable {
         case file(URL)
         case photo(PhotosPickerItem)

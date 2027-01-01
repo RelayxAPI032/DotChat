@@ -39,6 +39,20 @@
     </array>
     <key>NSAlarmKitUsageDescription</key>
     <string>在你确认后设置系统闹钟或倒计时，到时由 iPhone 响铃。</string>
+    <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+    <string>将你在「自定义」中确认的日程添加到系统日历，不读取已有日程。</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>用于获取默认提醒列表并添加你确认的提醒事项，不会将列表上传到服务器。</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>仅在你主动获取位置时显示当前位置，方便你在地图中查看或分享。</string>
+    <key>NSHealthShareUsageDescription</key>
+    <string>在你主动连接后，读取今天的步数和步行跑步距离，仅在本机显示。</string>
+    <key>NSMotionUsageDescription</key>
+    <string>在你选择 iPhone 计步器后，读取本机今天的步数和步行跑步距离。</string>
+    <key>NSFaceIDUsageDescription</key>
+    <string>用于确认是你本人在查看和管理 DotChat 的本机密码。</string>
+    <key>NSContactsUsageDescription</key>
+    <string>仅显示你通过系统联系人选择器主动选取的联系人，用于查看和分享电话或邮件地址。</string>
     <key>NSCameraUsageDescription</key>
     <string>用于扫描服务器配对码，或拍摄照片作为当前对话的附件。</string>
     <key>NSMicrophoneUsageDescription</key>

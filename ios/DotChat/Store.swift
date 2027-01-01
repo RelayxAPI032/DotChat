@@ -274,6 +274,17 @@ struct DraftStatus: Equatable, Sendable {
             return c
         }
     }
+    func savedDraft(_ id: String) -> Composition? { delivery.drafts[id] }
+
+    func discardSavedDraft(_ draft: Composition) {
+        let id = draft.chat.id
+        guard delivery.drafts[id]?.modified == draft.modified, id != current.id else { return }
+        delivery.drafts.removeValue(forKey: id)
+        imageDrafts.remove(id)
+        chatPlugins.removeValue(forKey: id)
+        saveSoon(immediate: true)
+    }
+
     var pendingChats: [Chat] {
         delivery.pending.values.sorted { $0.created > $1.created }.map { item in
             var c = item.chat

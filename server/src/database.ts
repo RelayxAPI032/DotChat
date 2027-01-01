@@ -12,6 +12,7 @@ export interface MessageMedia {
 }
 export interface Message {
   media?:MessageMedia[]; replyTo?:string;
+  projectFiles?:{index:number;projectId:string;path:string}[];
   id:string; role:string; text:string; created:number; tools:string[]; diff:string; usage:string;
   proposal?:string; model?:string; approvals:{id:string;text:string}[]; files:string[];
 }

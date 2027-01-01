@@ -53,6 +53,11 @@ struct MessageMedia: Codable, Hashable, Sendable {
     }
 }
 
+struct ProjectFileReference: Codable, Equatable, Sendable {
+    let index: Int
+    let projectId, path: String
+}
+
 struct Message: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var role: String
@@ -66,6 +71,7 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
     var approvals: [Approval] = []
     var files: [String] = []
     var media: [MessageMedia]?
+    var projectFiles: [ProjectFileReference]?
     var model: String?
 }
 struct Approval: Codable, Identifiable, Equatable, Sendable { var id: String; var text: String }

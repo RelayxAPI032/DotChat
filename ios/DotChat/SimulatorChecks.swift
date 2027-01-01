@@ -185,6 +185,9 @@ import ImageIO
             let copy = try await api.raw("/upload", query: ["chatId":chat.id, "messageId":reply, "index":"0"])
             guard !copy.isEmpty, copy.count <= ImageGenService.maxBytes, copy.starts(with: [0xff, 0xd8]),
                   test.error == nil else { throw APIError("同步副本异常") }
+            stage = "资料库与插件目录"
+            try await checkSidebar(api, chatID: chat.id, image: copy)
+            stage = "大图编辑"
             try await test.editImage(source)
             guard test.imageMode, test.draftAttachments.count == 1 else { throw APIError("大图无法编辑") }
             stage = "编辑返回内嵌 data URL 大图"
@@ -203,6 +206,27 @@ import ImageIO
             result = "PASS"
         } catch {
             result = "FAIL \(stage) \(error.localizedDescription)"
+        }
+    }
+
+    private static func checkSidebar(_ api: API, chatID: String, image: Data) async throws {
+        let apps: [AppConnector] = try await api.get("/plugins")
+        guard apps.first?.available == true else { throw APIError("未读到可用的测试插件") }
+        let images: LibraryPage = try await api.get("/library", query: ["filter": "images"])
+        guard let item = images.items.first(where: { $0.chatId == chatID && $0.image }) else {
+            throw APIError("未找到生成的图像")
+        }
+        let bytes = try await api.raw("/library/file", query: ["id": item.id])
+        guard image == bytes else { throw APIError("资料库副本与源文件不一致") }
+        let data = Data("文件内容".utf8)
+        let added: Ack = try await api.post("/library", LibraryMutation(action: "upload", name: "待办.txt", data: data.base64EncodedString()))
+        let page: LibraryPage = try await api.get("/library", query: ["filter": "all", "q": "待办"])
+        guard added.ok, let file = page.items.first, file.name == "待办.txt" else { throw APIError("资料库搜索失败") }
+        let starred: Ack = try await api.post("/library", LibraryMutation(action: "favorite", id: file.id, favorite: true))
+        let saved: LibraryPage = try await api.get("/library", query: ["filter": "favorites"])
+        let removed: Ack = try await api.post("/library", LibraryMutation(action: "remove", id: file.id))
+        guard starred.ok, saved.items.first?.id == file.id, saved.items.first?.favorite == true, removed.ok else {
+            throw APIError("资料库收藏或移除失败")
         }
     }
 

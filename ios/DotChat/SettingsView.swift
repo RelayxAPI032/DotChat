@@ -259,7 +259,7 @@ private struct SettingsDisclosure<Content: View>: View {
     }
 }
 
-private struct ImageSettingsCard: View {
+struct ImageSettingsCard: View {
     @Bindable var store: Store
     let active: Bool
     @Binding var expanded: Bool
@@ -298,11 +298,21 @@ private struct ImageSettingsCard: View {
             if expanded { editor.transition(.opacity) }
         }
         .onChange(of: active) { _, visible in if !visible { endEditing() } }
+        .onChange(of: store.imageConfig) { previous, value in
+            // Mirror provider saves from the studio without replacing unsaved
+            // account edits when the chat composer changes just the aspect ratio.
+            guard !active, previous.baseURL != value.baseURL || previous.apiKey != value.apiKey ||
+                previous.model != value.model || previous.fetchedModels != value.fetchedModels else { return }
+            draft = value
+            notice = nil
+            saved = false
+        }
         .onChange(of: expanded) { _, visible in if !visible { endEditing() } }
         .onChange(of: phase) { _, value in if value != .active { reveal = false } }
         .onDisappear { endEditing() }
         .onChange(of: draft.baseURL) { previous, next in
-            if (try? ImageGenConfig.normalized(previous)) != (try? ImageGenConfig.normalized(next)) {
+            if draft != store.imageConfig,
+               (try? ImageGenConfig.normalized(previous)) != (try? ImageGenConfig.normalized(next)) {
                 fetchTask?.cancel()
                 if !previous.isEmpty && draft.apiKey == store.imageConfig.apiKey { draft.apiKey = "" }
                 draft.fetchedModels = []

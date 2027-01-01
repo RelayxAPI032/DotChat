@@ -62,7 +62,9 @@ private struct MessageHistory: View {
         // Let the scroll view compensate for keyboard, composer and lazy row
         // size changes. Never issue another scroll from a geometry callback.
         .defaultScrollAnchor(browsingHistory ? .top : .bottom, for: .sizeChanges)
-        .scrollPosition($position)
+        // Match the tracked Dot row to the resize anchor. Otherwise SwiftUI
+        // tries to retain the top row as the keyboard moves the bottom edge.
+        .scrollPosition($position, anchor: store.current.id == "dots" && !browsingHistory ? .bottom : nil)
         .onScrollGeometryChange(for: Bool.self) { g in
             g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height <= 16
         } action: { _, near in

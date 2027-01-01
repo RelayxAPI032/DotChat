@@ -34,6 +34,7 @@ const engine = {
       emit({type:'delta',text:'，检查完成。'});
     }
   },
+  async apps(){return [{id:'sample',name:'测试插件',description:'供模拟器验证',isAccessible:true,isEnabled:true}]},
   async models(){return [{id:'local',efforts:['high'],isDefault:true},{id:'relay-demo',efforts:['high','persistent']}]},
   async history(){return []},async read(){return []},
   async interrupt(){},async steer(id,text){steered=text==='补充'},

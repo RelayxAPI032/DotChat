@@ -11,6 +11,7 @@ import {Auth} from './auth.js';
 import {registerPush,type Provider} from './push.js';
 import {Database,chat,message} from './database.js';
 import {fileRoutes,type Project} from './files.js';
+import {libraryRoutes} from './library.js';
 import {Turns,idSchema,fail,attachmentSchema,attachedMessage} from './turns.js';
 import type {CodexEngine} from './types.js';
 import {effortFallback,picker} from './models.js';
@@ -88,6 +89,17 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
       return [];
     });
     return picker(catalog,models,fallback);
+  });
+  let pendingApps:ReturnType<NonNullable<CodexEngine['apps']>>|undefined;
+  app.get('/plugins',async(_,reply)=>{
+    reply.header('Cache-Control','private, no-store');
+    if(!engine.apps)return reply.code(501).send({message:'服务器上的 Codex 不支持插件目录。'});
+    try{
+      pendingApps??=engine.apps().finally(()=>{pendingApps=undefined});
+      return await pendingApps;
+    }catch{
+      return reply.code(503).send({message:'无法读取插件目录，请检查服务器上的 Codex 版本和连接。'});
+    }
   });
   app.get('/search',async req=>db.list(z.object({q:z.string().max(150)}).parse(req.query).q));
   app.get('/messages',async req=>{
@@ -282,5 +294,6 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     turns.header(c);
   });
   fileRoutes(app,projects);
+  libraryRoutes(app,db,dir,projects);
   return {app,auth,turns};
 }

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
-import type { CodexEngine, EngineEvent, RunInput, ModelOption } from './types.js'
+import type { CodexEngine, Connector, EngineEvent, RunInput, ModelOption } from './types.js'
 import { modelCatalog } from './models.js'
 
 type Obj = Record<string, unknown>
@@ -9,6 +9,29 @@ type RpcId = string | number
 const obj = (v: unknown): Obj => typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Obj : {}
 const str = (v: unknown): string => typeof v === 'string' ? v : ''
 const rows = (v: unknown): Obj[] => Array.isArray(v) ? v.map(obj) : []
+
+// Advertise only public metadata, never raw app configuration or signed links.
+function connectors(data: Obj[]): Connector[] {
+  const result = new Map<string, Connector>()
+  for (const row of data) {
+    const id = str(row.id)
+    const name = str(row.name).trim()
+    if (!/^[a-zA-Z0-9._-]{1,160}$/.test(id) || !name || name.length > 140 || /[\p{Cc}\p{Cf}]/u.test(name)) continue
+    if (result.has(id)) continue
+    const app: Connector = {
+      id, name, description: Array.from(str(row.description).trim()).slice(0, 400).join(''),
+      isAccessible: row.isAccessible === true, isEnabled: row.isEnabled === true,
+    }
+    const link = str(row.installUrl)
+    if (link.length <= 1024 && URL.canParse(link)) {
+      const url = new URL(link)
+      if (url.protocol === 'https:' && url.hostname === 'chatgpt.com' &&
+          !url.port && !url.username && !url.password && !url.search && !url.hash) app.installUrl = url.href
+    }
+    result.set(id, app)
+  }
+  return [...result.values()]
+}
 
 // A relay can include its endpoint and authentication headers in error messages.
 function failure(value: unknown): Error {
@@ -50,10 +73,10 @@ class Connection {
     })
   }
 
-  async initialize(): Promise<void> {
+  async initialize(experimentalApi = false): Promise<void> {
     await this.call('initialize', {
       clientInfo: { name: 'dotchat', title: 'DotChat', version: '1.2.0' },
-      capabilities: { experimentalApi: false, requestAttestation: false },
+      capabilities: { experimentalApi, requestAttestation: false },
     })
     this.send({ method: 'initialized' })
   }
@@ -411,6 +434,19 @@ export class Codex implements CodexEngine {
       seen.add(cursor)
     } while (seen.size < 10)
     return result
+  }
+
+  async apps(): Promise<Connector[]> {
+    return this.using(async rpc => {
+      const deadline = setTimeout(() => rpc.close(Error('插件目录请求超时')), 20_000)
+      try {
+        // Only the short-lived catalog process opts into experimental app/list.
+        await rpc.initialize(true)
+        return connectors(await this.list(rpc, 'app/list', {}))
+      } finally {
+        clearTimeout(deadline)
+      }
+    })
   }
 
   async models(): Promise<ModelOption[]> {

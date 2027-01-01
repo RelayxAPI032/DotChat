@@ -4,6 +4,7 @@ struct Sidebar: View {
     let store: Store
     let close: () -> Void
     let show: (Panel) -> Void
+    let navigate: (SidebarPage) -> Void
 
     @State private var query = ""
     @State private var results: [Chat] = []
@@ -41,7 +42,12 @@ struct Sidebar: View {
                     quickActions
                     localItems(store.localImageChats, title:"本机图像对话", symbol:"photo")
                     localItems(store.pendingChats, title:"待发送", symbol:"tray.and.arrow.up")
-                    localItems(store.savedDrafts, title:"本机草稿", symbol:"doc.text")
+                    if !store.savedDrafts.isEmpty {
+                        actionRow("本机草稿（\(store.savedDrafts.count)）", symbol: "doc.text") { navigate(.drafts) }
+                            .listRowInsets(EdgeInsets(top: 0, leading: 32, bottom: 0, trailing: 20))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
                     VStack { Divider() }.frame(maxWidth:.infinity)
                         .listRowInsets(EdgeInsets(top: 10, leading: 32, bottom: 10, trailing: 24))
                         .listRowSeparator(.hidden)
@@ -126,6 +132,30 @@ struct Sidebar: View {
 
             Spacer(minLength: 12)
 
+            if !archived {
+                Menu {
+                    Button("导入 Codex 对话", systemImage: "tray.and.arrow.down") {
+                        show(.history)
+                    }
+                    if store.current.id != "dots" {
+                        Button("项目", systemImage: "square.stack.3d.up") {
+                            show(.projects)
+                        }
+                    }
+                    Button(
+                        "已归档",
+                        systemImage: "archivebox"
+                    ) {
+                        withAnimation(reduced ? nil : .snappy) {
+                            archived.toggle()
+                            showAll = false
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("对话与项目管理")
+            }
             Button {
                 withAnimation(reduced ? nil : .snappy) {
                     searchOpen = true
@@ -223,38 +253,18 @@ struct Sidebar: View {
         Group {
             actionRow("图像", symbol: "photo.badge.plus") {
                 endSearch()
-                show(.images)
+                navigate(.images)
             }
             actionRow("定时任务", symbol: "clock") {
-                show(.dots)
+                navigate(.tasks)
             }
             actionRow("资料库", symbol: "books.vertical") {
-                show(.files)
+                navigate(.library)
             }
             actionRow("自定义", symbol: "slider.horizontal.3") {
-                show(.settings)
+                navigate(.customize)
             }
-            Menu {
-                Button("导入 Codex 对话", systemImage: "tray.and.arrow.down") {
-                    show(.history)
-                }
-                if store.current.id != "dots" {
-                    Button("项目", systemImage: "square.stack.3d.up") {
-                        show(.projects)
-                    }
-                }
-                Button(
-                    archived ? "返回最近对话" : "已归档",
-                    systemImage: archived ? "chevron.backward" : "archivebox"
-                ) {
-                    withAnimation(reduced ? nil : .snappy) {
-                        archived.toggle()
-                        showAll = false
-                    }
-                }
-            } label: {
-                actionLabel("探索", symbol: "square.grid.2x2")
-            }
+            actionRow("探索", symbol: "square.grid.2x2") { navigate(.explore) }
         }
         .listRowInsets(EdgeInsets(top: 0, leading: 32, bottom: 0, trailing: 20))
         .listRowSeparator(.hidden)
