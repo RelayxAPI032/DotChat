@@ -24,6 +24,7 @@ private struct MessageHistory: View {
     @State private var nearBottom = true
     @State private var pastEnd = false
     @State private var scrolling = false
+    @State private var viewportHeight: CGFloat = 0
 
     var body: some View {
         ScrollView {
@@ -61,17 +62,16 @@ private struct MessageHistory: View {
         .scrollBounceBehavior(.basedOnSize,axes:.vertical)
         .defaultScrollAnchor(.bottom,for:.initialOffset)
         .defaultScrollAnchor(.top,for:.alignment)
-        // Let the scroll view compensate for keyboard, composer and lazy row
-        // size changes. Never issue another scroll from a geometry callback.
+        // Preserve the reader's position during resizes. Do not issue a scroll
+        // while the keyboard or an interactive drag is changing the viewport.
         .defaultScrollAnchor(browsingHistory ? .top : .bottom, for: .sizeChanges)
-        // Keep the resize anchor above as the sole keyboard compensation.
-        // A second bottom row anchor can push the final row above the viewport.
         .scrollPosition($position)
         .onScrollGeometryChange(for: HistoryEdge.self) { g in
             HistoryEdge(g)
         } action: { _, edge in
             if nearBottom != edge.near { nearBottom = edge.near }
             if pastEnd != edge.pastEnd { pastEnd = edge.pastEnd }
+            if store.current.id == "dots", viewportHeight != edge.height { viewportHeight = edge.height }
         }
         .onScrollPhaseChange { old, phase, context in
             scrolling = phase != .idle
@@ -81,12 +81,12 @@ private struct MessageHistory: View {
             let gap = g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height
             browsingHistory = gap > 16
         }
-        .task(id: pastEnd && !scrolling && store.current.id == "dots") {
-            // Let interactive dismissal and rubber-banding settle. Correct only
-            // a persistent out-of-range offset, never a valid reading position.
-            guard pastEnd, !scrolling, store.current.id == "dots" else { return }
-            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
-            guard !Task.isCancelled, pastEnd, !scrolling, !store.messages.isEmpty else { return }
+        .task(id: correctionHeight) {
+            // Lazy row estimates can leave recent messages below the keyboard
+            // or move the end above the viewport. Recheck after layout settles.
+            guard let height = correctionHeight else { return }
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard !Task.isCancelled, correctionHeight == height, !store.messages.isEmpty else { return }
             browsingHistory = false
             var transaction = Transaction()
             transaction.disablesAnimations = true
@@ -107,9 +107,16 @@ private struct MessageHistory: View {
         }
     }
 
+    private var correctionHeight: CGFloat? {
+        guard store.current.id == "dots", viewportHeight > 0, !scrolling,
+              pastEnd || (!browsingHistory && !nearBottom) else { return nil }
+        return viewportHeight
+    }
+
     private struct HistoryEdge: Equatable {
         let near: Bool
         let pastEnd: Bool
+        let height: CGFloat
 
         init(_ geometry: ScrollGeometry) {
             let top = -geometry.contentInsets.top
@@ -117,6 +124,7 @@ private struct MessageHistory: View {
             let distance = end - geometry.contentOffset.y
             near = distance <= 16
             pastEnd = geometry.containerSize.height > 0 && distance < -8
+            height = geometry.containerSize.height.rounded()
         }
     }
 

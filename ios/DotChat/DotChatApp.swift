@@ -652,21 +652,13 @@ private struct Home: View {
 
     private func conversation(_ assistant: Bool) -> some View {
         NavigationStack {
-            Group {
-                if assistant {
-                    // Give the transcript a real viewport. Keyboard avoidance changes
-                    // its height once, without moving either edge inside the scroll view.
-                    VStack(spacing: 0) {
-                        dotHeader
-                        history.clipped()
-                        inputBar(true)
-                    }
-                } else {
-                    history.safeAreaInset(edge: .bottom, spacing: 0) {
-                        inputBar(false)
-                            .animation(reduced ? nil : .snappy(duration: 0.22), value: editing)
-                    }
-                }
+            // Keep a single TextKit editor mounted across chat and Dot. Replacing
+            // its parent during a switch can resign the new first responder just
+            // as the keyboard commits a marked range.
+            VStack(spacing: 0) {
+                if assistant { dotHeader.padding(.bottom, 6) }
+                history.clipped()
+                inputBar(assistant)
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { if !assistant { conversationToolbar } }

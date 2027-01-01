@@ -134,17 +134,21 @@ import ImageIO
             test.newChat()
             let chat = test.current
             try await exerciseEditor(test, prefix: "聊天")
+            let chatEditor = editor()
             let saved = test.draft
             stage = "Dot 中文组词与多行输入"
             test.select(dots)
             try await wait { test.readyForInput }
             try await exerciseEditor(test, prefix: "Dot")
+            guard let chatEditor, editor() === chatEditor, chatEditor.isFirstResponder else {
+                throw APIError("切换到 Dot 时输入框被替换或失去焦点")
+            }
             stage = "切换会话与生图指令"
             test.select(chat)
             guard test.draft == saved else { throw APIError("切换 Dot 丢失输入内容") }
             test.draft = ""
             try await Task.sleep(for: .milliseconds(200))
-            guard let editor = editor(), editor.isFirstResponder, editor.text.isEmpty, editor.bounds.height <= 50 else {
+            guard let editor = editor(), editor === chatEditor, editor.isFirstResponder, editor.text.isEmpty, editor.bounds.height <= 50 else {
                 throw APIError("切换后输入框未恢复单行状态")
             }
             editor.insertText("/生图 ")
