@@ -12,6 +12,7 @@ import {registerPush,type Provider} from './push.js';
 import {Database,chat,message} from './database.js';
 import {fileRoutes,type Project} from './files.js';
 import {libraryRoutes} from './library.js';
+import {Titles} from './titles.js';
 import {Turns,idSchema,fail,attachmentSchema,attachedMessage} from './turns.js';
 import type {CodexEngine} from './types.js';
 import {effortFallback,picker} from './models.js';
@@ -63,6 +64,8 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   }
   const notify=registerPush(app,auth,provider);
   const turns=new Turns(dir,db,engine,projects,push,notify);
+  const titles=new Titles(turns);
+  turns.titleNewChat=id=>titles.add(id);
   const heartbeat=setInterval(()=>{
     for(const [client,bearer] of clients){
       if(!auth.valid(bearer))client.close(1008);
@@ -75,7 +78,7 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     client.on('close',()=>clients.delete(client));
     client.send(JSON.stringify({type:'ready',seq}));
   });
-  app.addHook('onClose',async()=>{clearInterval(heartbeat);await turns.close()});
+  app.addHook('onClose',async()=>{clearInterval(heartbeat);titles.stop();await turns.close()});
   const ok={ok:true};
   app.get('/health',async()=>ok);
   app.get('/state',async()=>({projects:projects.map(({id,name,writable})=>({id,name,writable})),chats:db.list(),seq}));
@@ -164,14 +167,15 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     ])).digest('hex');
     const accepted=await turns.reserve({...s,assistantId},digest,async project=>{
       const uploads=attachments.some(a=>a.data!=null)?[requestId,assistantId]:[assistantId];
-      const {c,user,assistant}=await turns.withUploads(id,uploads,async()=>{
+      const {c,user,assistant,fresh}=await turns.withUploads(id,uploads,async()=>{
         await turns.storeAttachments(id,requestId,attachments,project);
         await turns.storeAttachments(id,assistantId,[image]);
         if(turns.closed)fail(503,'服务正在关闭');
         const user=attachedMessage('user',prompt,requestId,attachments,projectId);
         const assistant=attachedMessage('assistant','',assistantId,[image]);
         if(model)assistant.model=model;
-        const c=db.get(id)??{...chat(id,Array.from(prompt).slice(0,36).join('')),projectId};
+        const previous=db.get(id);
+        const c=previous??{...chat(id,Array.from(prompt).slice(0,36).join('')),projectId};
         if(id==='dots'){
           c.title=turns.dots.name;
           c.timezone=turns.dots.timezone;
@@ -187,10 +191,12 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
           db.put(id,user);
           db.put(id,assistant);
         });
-        return {c,user,assistant};
+        return {c,user,assistant,fresh:!previous};
       });
       push({type:'chat',chatId:id,chat:c});
       for(const msg of [user,assistant])push({type:'message',chatId:id,message:msg});
+      if(fresh)titles.add(id);
+      titles.add(id,assistant.id);
       return {assistantId};
     });
     if(accepted.assistantId)return {...ok,assistantId:accepted.assistantId};
@@ -258,6 +264,7 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     if(fields.projectId!=null&&fields.projectId!==c.projectId){
       db.link(id,null);c.mode='read-only';
     }
+    if(fields.title && id!=='dots') c.titleSource='manual';
     Object.assign(c,fields);
     turns.header(c);
     return ok;
@@ -295,5 +302,6 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   });
   fileRoutes(app,projects);
   libraryRoutes(app,db,dir,projects);
+  titles.routes(app);
   return {app,auth,turns};
 }

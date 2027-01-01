@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { Database, Message } from './database.js';
@@ -80,7 +81,7 @@ export function libraryRoutes(app: FastifyInstance, db: Database, dir: string, p
       SELECT i.id, i.name, i.created, i.image, i.starred, m.chat, ${rank} AS rank,
         json_extract(c.header,'$.title') AS conversation,
         CASE WHEN json_extract(m.content,'$.role')='assistant'
-          THEN coalesce((
+          THEN coalesce((SELECT title FROM image_titles WHERE message_id=m.id), (
             SELECT nullif(substr(trim(json_extract(u.content,'$.text')),1,80),'') FROM messages u
             WHERE u.seq=m.seq-1 AND u.chat=m.chat AND json_extract(u.content,'$.role')='user'
               AND u.id=coalesce(json_extract(m.content,'$.replyTo'), u.id)
@@ -107,16 +108,14 @@ export function libraryRoutes(app: FastifyInstance, db: Database, dir: string, p
     };
   });
 
-  app.get('/library/file', async (request, reply) => {
-    const {id} = z.strictObject({id: identifier}).parse(request.query);
+  async function readItem(id: string, imageOnly: boolean) {
     const row = db.db.prepare(`
-      SELECT i.name, i.message_id, i.position, m.content, m.chat, b.bytes
+      SELECT i.name, i.image, i.message_id, i.position, m.content, m.chat, b.bytes
       FROM library_items i LEFT JOIN library_content b ON b.id=i.id
         LEFT JOIN messages m ON m.id=i.message_id WHERE i.id=? AND i.hidden=0
     `).get(id) ?? fail(404, '资料不存在');
-    const send = (bytes: Buffer) => reply.type('application/octet-stream')
-      .header('X-Content-Type-Options', 'nosniff').send(bytes);
-    if (row.bytes instanceof Uint8Array) return send(Buffer.from(row.bytes));
+    if (imageOnly && !row.image) fail(415, '此资料不是图片');
+    if (row.bytes instanceof Uint8Array) return Buffer.from(row.bytes);
     if (!row.content) fail(404, '附件不存在');
     const message: Message = JSON.parse(String(row.content));
     const ref = message.media?.find(m => m.index === row.position && m.path)
@@ -125,11 +124,52 @@ export function libraryRoutes(app: FastifyInstance, db: Database, dir: string, p
     if (!project || (ref && !ref.path)) fail(403, '此项目已无法访问');
     const path = ref?.path ?? ['uploads', row.chat, row.message_id, row.position, row.name].join('/');
     try {
-      return send(await readProjectFile(project, path));
+      return await readProjectFile(project, path);
     } catch (error) {
       if ((error as {statusCode?: number}).statusCode) throw error;
       fail(404, '原文件已移走或无法访问');
     }
+  }
+
+  app.get('/library/file', async (request, reply) => {
+    const {id} = z.strictObject({id: identifier}).parse(request.query);
+    const bytes = await readItem(id, false);
+    return reply.type('application/octet-stream').header('X-Content-Type-Options', 'nosniff').send(bytes);
+  });
+
+  // Always check visibility and re-open project references before a cache hit.
+  // Bound simultaneous decodes and keep only small, content-keyed thumbnails.
+  const thumbs = new Map<string, Buffer>();
+  let active = 0;
+  app.get('/library/image', async (request, reply) => {
+    const {id, size} = z.strictObject({id: identifier, size: z.enum(['thumb', 'preview'])}).parse(request.query);
+    const small = size === 'thumb';
+    if (active >= (small ? 4 : 6)) fail(429, '图片处理中，请稍后重试');
+    active++;
+    try {
+      const bytes = await readItem(id, true);
+      const key = small ? createHash('sha256').update(bytes).digest('hex') : '';
+      const cached = thumbs.get(key);
+      if (cached) return reply.type('image/webp').header('X-Content-Type-Options', 'nosniff').send(cached);
+      const edge = small ? 160 : 1600;
+      let output: Buffer;
+      try {
+        const decoder = sharp(bytes, {limitInputPixels: 100_000_000, pages: 1, failOn: 'error'});
+        const info = await decoder.metadata();
+        if (!['jpeg', 'png', 'gif', 'webp', 'heif'].includes(info.format) ||
+            info.width > 32768 || info.height > 32768) throw Error('unsupported image');
+        output = await decoder.autoOrient()
+          .resize(edge, edge, {fit: 'inside', withoutEnlargement: true})
+          .webp({quality: small ? 74 : 88, effort: 2}).timeout({seconds: 8}).toBuffer();
+      } catch {
+        fail(415, '无法转换图片，请尝试打开原图');
+      }
+      if (small && output.length <= 65536) {
+        if (thumbs.size >= 128) thumbs.delete(thumbs.keys().next().value!);
+        thumbs.set(key, output);
+      }
+      return reply.type('image/webp').header('X-Content-Type-Options', 'nosniff').send(output);
+    } finally { active--; }
   });
 
   app.post('/library', {bodyLimit: maxBytes * 4 / 3 + 65536}, async request => {

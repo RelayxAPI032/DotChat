@@ -22,6 +22,8 @@ private struct MessageHistory: View {
     @State private var position = ScrollPosition(idType: String.self)
     @State private var browsingHistory = false
     @State private var nearBottom = true
+    @State private var pastEnd = false
+    @State private var scrolling = false
 
     var body: some View {
         ScrollView {
@@ -62,20 +64,33 @@ private struct MessageHistory: View {
         // Let the scroll view compensate for keyboard, composer and lazy row
         // size changes. Never issue another scroll from a geometry callback.
         .defaultScrollAnchor(browsingHistory ? .top : .bottom, for: .sizeChanges)
-        // Match the tracked Dot row to the resize anchor. Otherwise SwiftUI
-        // tries to retain the top row as the keyboard moves the bottom edge.
-        .scrollPosition($position, anchor: store.current.id == "dots" && !browsingHistory ? .bottom : nil)
-        .onScrollGeometryChange(for: Bool.self) { g in
-            g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height <= 16
-        } action: { _, near in
-            if nearBottom != near { nearBottom = near }
+        // Keep the resize anchor above as the sole keyboard compensation.
+        // A second bottom row anchor can push the final row above the viewport.
+        .scrollPosition($position)
+        .onScrollGeometryChange(for: HistoryEdge.self) { g in
+            HistoryEdge(g)
+        } action: { _, edge in
+            if nearBottom != edge.near { nearBottom = edge.near }
+            if pastEnd != edge.pastEnd { pastEnd = edge.pastEnd }
         }
         .onScrollPhaseChange { old, phase, context in
+            scrolling = phase != .idle
             if phase == .interacting { browsingHistory = true }
             guard phase == .idle, old == .interacting || old == .decelerating else { return }
             let g = context.geometry
             let gap = g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height
             browsingHistory = gap > 16
+        }
+        .task(id: pastEnd && !scrolling && store.current.id == "dots") {
+            // Let interactive dismissal and rubber-banding settle. Correct only
+            // a persistent out-of-range offset, never a valid reading position.
+            guard pastEnd, !scrolling, store.current.id == "dots" else { return }
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            guard !Task.isCancelled, pastEnd, !scrolling, !store.messages.isEmpty else { return }
+            browsingHistory = false
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { position.scrollTo(edge: .bottom) }
         }
         .onChange(of:store.messages.last?.id) {
             if store.messages.last?.role == "user" || store.generatingImage {
@@ -89,6 +104,19 @@ private struct MessageHistory: View {
                     .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
                     .controlSize(.large).padding(.bottom,8)
             }
+        }
+    }
+
+    private struct HistoryEdge: Equatable {
+        let near: Bool
+        let pastEnd: Bool
+
+        init(_ geometry: ScrollGeometry) {
+            let top = -geometry.contentInsets.top
+            let end = max(top, geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height)
+            let distance = end - geometry.contentOffset.y
+            near = distance <= 16
+            pastEnd = geometry.containerSize.height > 0 && distance < -8
         }
     }
 

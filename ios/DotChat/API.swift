@@ -90,6 +90,12 @@ struct API: Codable, Sendable {
         try await perform(request(path, query: query))
     }
 
+    func libraryImage(_ id: String, thumbnail: Bool) async throws -> Data {
+        var req = try request("/library/image", query: ["id": id, "size": thumbnail ? "thumb" : "preview"])
+        req.timeoutInterval = thumbnail ? 8 : 14
+        return try await perform(req)
+    }
+
     @concurrent func get<T: Decodable & Sendable>(
         _ path: String, query: [String: String] = [:]
     ) async throws -> T {

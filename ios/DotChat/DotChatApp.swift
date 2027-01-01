@@ -243,7 +243,15 @@ private struct Home: View {
             LibraryView(store: store, menu: menu, pair: pair, files: { leavePage(.panel(.files)) },
                         chat: { leavePage(.chat) }, compose: { leavePage(.compose) })
         case .customize:
+            #if DEBUG && targetEnvironment(simulator)
+            if CommandLine.arguments.contains("-previewTitles") {
+                NavigationStack { TitleSettings(store: store) }
+            } else {
+                CustomizePage(store: store, menu: menu, plugins: { leavePage(.page(.explore)) }, pair: pair)
+            }
+            #else
             CustomizePage(store: store, menu: menu, plugins: { leavePage(.page(.explore)) }, pair: pair)
+            #endif
         case .explore:
             PluginCatalog(store: store, menu: menu, use: activatePlugin)
         case .drafts:
@@ -580,7 +588,7 @@ private struct Home: View {
                         editing = false
                         store.draft = ""
                     }
-                    try? await Task.sleep(for: .milliseconds(600))
+                    try? await Task.sleep(for: .milliseconds(2600))
                     editing = true
                     try? await Task.sleep(for: .milliseconds(450))
                     store.draft = "把下午的复盘改到三点。\n再帮我安排半小时散步吧。"
@@ -642,46 +650,59 @@ private struct Home: View {
         panel = destination == .phone ? .phone : nil
     }
 
-    private func conversation(_ assistant:Bool) -> some View {
+    private func conversation(_ assistant: Bool) -> some View {
         NavigationStack {
-            Transcript(store: store, systemInteraction: $viewingPhoto)
-                .frame(maxWidth:.infinity,maxHeight:.infinity)
-                .contentShape(Rectangle())
-                .onTapGesture { editing = false }
-                .safeAreaInset(edge:.bottom,spacing:0) {
-                    VStack(alignment:.leading,spacing:0) {
-                        // Reserve space only on an empty page. Fading while typing never moves the composer.
-                        if (assistant || store.current.updated == 0) && store.messages.isEmpty &&
-                            !store.current.busy && (verticalSize != .compact || !editing) {
-                            let visible = showSuggestions
-                            suggestions(assistant)
-                                .opacity(visible ? 1 : 0)
-                                .allowsHitTesting(visible)
-                                .accessibilityHidden(!visible)
-                                .frame(maxHeight:visible ? nil : 0,alignment:.bottom)
-                                .clipped()
-                                .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:visible)
-                        }
-                        Composer(store:store, active:tab != .account && !open && page == nil, showFiles:{show(.files)},showProjects:{show(.projects)},
-                                 showCatalog: { navigate(.explore) }, showExtra: showExtra,
-                                 showSettings: { show(.settings); store.requestedImageSettings += 1 },
-                                 requestPairing:requestPairing,focus:$editing,systemInteraction:$systemInteraction)
-                            .layoutPriority(1)
-                    }
-                    .padding(.bottom, editing ? 0 : 50)
-                    .animation(reduced ? nil : .snappy(duration: 0.22), value: editing)
-                }
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { if !assistant { conversationToolbar } }
-                .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    if assistant {
+            Group {
+                if assistant {
+                    // Give the transcript a real viewport. Keyboard avoidance changes
+                    // its height once, without moving either edge inside the scroll view.
+                    VStack(spacing: 0) {
                         dotHeader
-                            .background(Color(uiColor: .systemBackground).ignoresSafeArea(edges: .top))
+                        history.clipped()
+                        inputBar(true)
+                    }
+                } else {
+                    history.safeAreaInset(edge: .bottom, spacing: 0) {
+                        inputBar(false)
+                            .animation(reduced ? nil : .snappy(duration: 0.22), value: editing)
                     }
                 }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { if !assistant { conversationToolbar } }
+            .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
         }
         .modifier(ComposerMenuOverlay())
+    }
+
+    private var history: some View {
+        Transcript(store: store, systemInteraction: $viewingPhoto)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { editing = false }
+    }
+
+    private func inputBar(_ assistant: Bool) -> some View {
+        VStack(alignment:.leading,spacing:0) {
+            // Reserve space only on an empty page. Fading while typing never moves the composer.
+            if (assistant || store.current.updated == 0) && store.messages.isEmpty &&
+                !store.current.busy && (verticalSize != .compact || !editing) {
+                let visible = showSuggestions
+                suggestions(assistant)
+                    .opacity(visible ? 1 : 0)
+                    .allowsHitTesting(visible)
+                    .accessibilityHidden(!visible)
+                    .frame(maxHeight:visible ? nil : 0,alignment:.bottom)
+                    .clipped()
+                    .animation(reduced ? nil : .spring(duration:0.22,bounce:0),value:visible)
+            }
+            Composer(store:store, active:tab != .account && !open && page == nil, showFiles:{show(.files)},showProjects:{show(.projects)},
+                     showCatalog: { navigate(.explore) }, showExtra: showExtra,
+                     showSettings: { show(.settings); store.requestedImageSettings += 1 },
+                     requestPairing:requestPairing,focus:$editing,systemInteraction:$systemInteraction)
+                .layoutPriority(1)
+        }
+        .padding(.bottom, editing ? 0 : 50)
     }
 
     private var showSuggestions: Bool {

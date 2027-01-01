@@ -144,6 +144,11 @@ devices share one library. All responses use `Cache-Control: no-store`.
   ignoring ASCII case. Pages contain up to 30 items. Reuse `next` as `cursor`
   with the same search and filter until omitted. Refresh to reflect changes
   made from other devices.
+- `GET /library/image?id=…&size=thumb|preview` returns a no-store WebP
+  (long edge at most 160 or 1600 pixels, EXIF orientation applied). It checks
+  the same visibility and source permissions as the original, even on a cache hit.
+  A 415 means the client may try decoding the original, 429 means retry later.
+  Generated images prefer their own organized title when available.
 - `GET /library/file?id=…` returns up to 12 MiB of raw bytes with
   `Content-Type: application/octet-stream` and `X-Content-Type-Options: nosniff`.
   Only an item ID is accepted. Stored project references are resolved against

@@ -17,6 +17,10 @@ writeFileSync(join(workspace,'demo.txt'),'sample');
 let resolveApproval;
 let steered = false;
 const engine = {
+  async title({model}) {
+    if (!['codex-review', 'relay-demo'].includes(model)) throw Error('Wrong title model');
+    return '资料库联调';
+  },
   async run(input, emit) {
     emit({type:'thread',threadId:input.threadId || randomUUID()});
     if (input.prompt === '整段推送') {

@@ -248,6 +248,15 @@ struct CustomizePage: View {
                     }
                     profile(true)
                     profile(false)
+                    if store.api.token.isEmpty {
+                        Button(action: pair) {
+                            CustomizeLabel("整理标题", "textformat", .blue, "配对服务器", chevron: true)
+                        }
+                    } else {
+                        NavigationLink { TitleSettings(store: store) } label: {
+                            CustomizeLabel("整理标题", "textformat", .blue, "对话与生图")
+                        }
+                    }
                 }
                 Section {
                     NavigationLink { MailPage() } label: {

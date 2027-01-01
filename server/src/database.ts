@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Mode } from './types.js';
 
 export interface Chat {
+  titleSource?:'manual'|'auto'|'fallback';
   id:string; title:string; projectId:string; pinned:boolean; archived:boolean; updated:number;
   status:string; mode:Mode; model:string; effort:string; timezone?:string; historyRevision?:number;
 }

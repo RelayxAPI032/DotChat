@@ -68,10 +68,14 @@ extension Store {
 struct LibraryPreview: View {
     let item: LibraryItem
     let store: Store
+    let poster: UIImage?
     let save: @MainActor (LibraryMutation) async throws -> Void
     let finish: (LibraryExit?) -> Void
 
     @State private var content: LibraryContent?
+    @State private var showingPreview = false
+    @State private var fullData: Data?
+    @State private var requestOriginal = false
     @State private var failure: String?
     @State private var retry = 0
     @State private var favorite: Bool?
@@ -101,11 +105,17 @@ struct LibraryPreview: View {
             } else {
                 VStack {
                     documentHeader
+                    if let poster {
+                        Image(uiImage: poster).resizable().scaledToFit().frame(maxHeight: 320)
+                    }
                     if let failure {
                         ContentUnavailableView {
                             Label("无法打开资料", systemImage: "exclamationmark.triangle")
                         } description: { Text(failure) } actions: {
                             Button("重试") { retry += 1 }.buttonStyle(.glass)
+                            if item.image && !requestOriginal {
+                                Button("打开原图") { requestOriginal = true; retry += 1 }.buttonStyle(.glass)
+                            }
                         }
                     } else {
                         Spacer()
@@ -121,6 +131,18 @@ struct LibraryPreview: View {
             guard content == nil else { return }
             failure = nil
             do {
+                if item.image && !requestOriginal && !store.api.token.isEmpty {
+                    do {
+                        let bytes = try await store.api.libraryImage(item.id, thumbnail: false)
+                        let result = try await LibraryContent.read(bytes, item: item)
+                        try Task.checkCancellation()
+                        showingPreview = true
+                        content = result
+                        return
+                    } catch let error as APIError where [400, 404, 415].contains(error.statusCode ?? 0) {
+                        try Task.checkCancellation()
+                    }
+                }
                 let bytes = try await download()
                 let result = try await LibraryContent.read(bytes, item: item)
                 try Task.checkCancellation()
@@ -152,6 +174,15 @@ struct LibraryPreview: View {
             Button("继续编辑", role: .cancel) {}
         }
         .onDisappear { operation?.cancel() }
+    }
+
+    private func original(_ content: LibraryContent) async throws -> Data {
+        guard showingPreview else { return content.bytes }
+        if let fullData { return fullData }
+        let bytes = try await download()
+        try Task.checkCancellation()
+        fullData = bytes
+        return bytes
     }
 
     private func download() async throws -> Data {
@@ -204,6 +235,17 @@ struct LibraryPreview: View {
                 }
             }
             if let content {
+                if showingPreview {
+                    Button("查看原图", systemImage: "photo") {
+                        perform {
+                            let bytes = try await original(content)
+                            let result = try await LibraryContent.read(bytes, item: item)
+                            try Task.checkCancellation()
+                            self.content = result
+                            showingPreview = false
+                        }
+                    }
+                }
                 if content.image == nil {
                     Button("分享", systemImage: "square.and.arrow.up") { export(content) }
                     Button("系统预览", systemImage: "doc.text.magnifyingglass") { export(content, preview: true) }
@@ -262,7 +304,8 @@ struct LibraryPreview: View {
             LibraryImageEditor(image: image, tool: tool, cancel: { self.tool = nil }) { output in
                 perform {
                     if tool == .erase {
-                        let original = try await ImageGenService.reference(content.bytes)
+                        let bytes = try await self.original(content)
+                        let original = try await ImageGenService.reference(bytes)
                         let mask = try await ImageGenService.reference(output)
                         try Task.checkCancellation()
                         try store.useLibraryFiles([original, mask], question: "以第一张原图为准，移除第二张图中粉色涂抹区域内的物体，自然补全背景，保留其他区域，不要保留涂抹标记。", edit: true)
@@ -288,7 +331,8 @@ struct LibraryPreview: View {
                         more
                         Button {
                             perform {
-                                try await ImageLightbox.savePhoto(content.bytes)
+                                let bytes = try await original(content)
+                                try await ImageLightbox.savePhoto(bytes)
                                 saved = true
                             }
                         } label: { Image(systemName: saved ? "checkmark" : "arrow.down.to.line") }
@@ -302,8 +346,8 @@ struct LibraryPreview: View {
                     Spacer()
                     HStack(alignment: .top, spacing: 0) {
                         action("编辑", "plus.bubble") { use(content, edit: true) }
-                        action("调整大小", "arrow.up.left.and.arrow.down.right") { self.tool = .resize }
-                        action("标注", "scribble") { self.tool = .markup }
+                        action("调整大小", "arrow.up.left.and.arrow.down.right") { startTool(.resize, content) }
+                        action("标注", "scribble") { startTool(.markup, content) }
                         action("移除", "eraser") { removing = true }
                     }
                     .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 28)
@@ -321,6 +365,18 @@ struct LibraryPreview: View {
         }
     }
 
+    private func startTool(_ next: LibraryImageTool, _ content: LibraryContent) {
+        guard showingPreview else { tool = next; return }
+        perform {
+            let bytes = try await original(content)
+            let result = try await LibraryContent.read(bytes, item: item)
+            try Task.checkCancellation()
+            self.content = result
+            showingPreview = false
+            tool = next
+        }
+    }
+
     private func action(_ title: String, _ symbol: String, run: @escaping () -> Void) -> some View {
         Button(action: run) {
             VStack(spacing: 8) {
@@ -334,8 +390,9 @@ struct LibraryPreview: View {
     private func use(_ content: LibraryContent, question: String = "", extras: [Attachment] = [], edit: Bool = false) {
         perform {
             let file: Attachment
-            if edit { file = try await ImageGenService.reference(content.bytes) }
-            else { file = await LibraryShare.attachment(content.bytes, name: item.name) }
+            let bytes = try await original(content)
+            if edit { file = try await ImageGenService.reference(bytes) }
+            else { file = await LibraryShare.attachment(bytes, name: item.name) }
             try Task.checkCancellation()
             try store.useLibraryFiles([file] + extras, question: question, edit: edit)
             finish(question.isEmpty ? .draft : .sent)
@@ -344,7 +401,8 @@ struct LibraryPreview: View {
 
     private func export(_ content: LibraryContent, preview: Bool = false) {
         perform {
-            let url = try await LibraryShare.write(content.bytes, name: item.name)
+            let bytes = try await original(content)
+            let url = try await LibraryShare.write(bytes, name: item.name)
             guard !Task.isCancelled else { LibraryShare.clean(url); return }
             if preview {
                 guard QLPreviewController.canPreview(url as NSURL) else {

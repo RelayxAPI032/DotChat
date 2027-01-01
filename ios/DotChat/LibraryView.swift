@@ -9,6 +9,16 @@ struct LibraryItem: Decodable, Identifiable, Sendable {
     var favorite: Bool
     let chatId: String?
 
+    // Message attachment IDs are m_<message UUID>_<index>. Standalone uploads
+    // and unknown formats deliberately have no conversation cache lookup.
+    var photoSource: PhotoSource? {
+        let parts = id.split(separator: "_")
+        guard image, let chatId, parts.count == 3, parts[0] == "m",
+              UUID(uuidString: String(parts[1])) != nil, let index = Int(parts[2]), (0..<12).contains(index)
+        else { return nil }
+        return PhotoSource(chat: chatId, message: String(parts[1]), media: MessageMedia(index: index, name: name))
+    }
+
     var date: Date { Date(timeIntervalSince1970: Double(created) / 1000) }
     var displayName: String { title.isEmpty ? name : title }
     var removal: String { chatId == nil ? "删除文件" : "从资料库移除" }
@@ -144,7 +154,7 @@ struct LibraryView: View {
             if let value { photo = nil; upload(.photo(value)) }
         }
         .fullScreenCover(item: $preview, onDismiss: finishPreview) { item in
-            LibraryPreview(item: item, store: store, save: save) { destination in
+            LibraryPreview(item: item, store: store, poster: thumbnails.cached(item, store: store), save: save) { destination in
                 exit = destination
                 preview = nil
             }
@@ -301,7 +311,7 @@ struct LibraryView: View {
 
     private func row(_ item: LibraryItem) -> some View {
         HStack(spacing: 16) {
-            LibraryIcon(item: item, api: store.api, cache: thumbnails)
+            LibraryIcon(item: item, store: store, cache: thumbnails, revision: requestID)
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.displayName).font(.body)
                     .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
@@ -474,16 +484,18 @@ struct LibraryView: View {
     #endif
 }
 
-@MainActor private final class LibraryThumbnails {
+@MainActor final class LibraryThumbnails {
     private let images = NSCache<NSString, UIImage>()
     private var active = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
     init() { images.countLimit = 80 }
 
-    // The same authenticated route also serves full-size downloads. Keep at most
-    // two originals in flight, and retain only the downsampled images.
-    func thumbnail(_ id: String, api: API) async throws -> UIImage {
-        if let cached = images.object(forKey: id as NSString) { return cached }
+    func cached(_ item: LibraryItem, store: Store) -> UIImage? {
+        images.object(forKey: item.id as NSString) ?? item.photoSource.flatMap { store.imageCache.placeholder($0) }
+    }
+
+    func thumbnail(_ item: LibraryItem, store: Store) async throws -> UIImage {
+        if let image = cached(item, store: store) { return image }
         if active < 2 { active += 1 }
         else { await withCheckedContinuation { waiting.append($0) } }
         defer {
@@ -491,26 +503,39 @@ struct LibraryView: View {
             else { waiting.removeFirst().resume() }
         }
         try Task.checkCancellation()
-        if let cached = images.object(forKey: id as NSString) { return cached }
-        let bytes = try await api.raw("/library/file", query: ["id": id])
-        let image = try await LibraryShare.decode(bytes)
+        if let image = cached(item, store: store) { return image }
+        let image: UIImage
+        do {
+            let bytes = try await store.api.libraryImage(item.id, thumbnail: true)
+            let decoded = try await LibraryShare.decode(bytes)
+            image = decoded
+        } catch let error as APIError where [400, 404, 415].contains(error.statusCode ?? 0) {
+            // Older servers and formats the server cannot transcode (e.g. HEIC).
+            try Task.checkCancellation()
+            let bytes = try await store.api.raw("/library/file", query: ["id": item.id])
+            image = try await LibraryShare.decode(bytes)
+        }
         try Task.checkCancellation()
-        images.setObject(image, forKey: id as NSString)
+        images.setObject(image, forKey: item.id as NSString)
         return image
     }
 }
 
 private struct LibraryIcon: View {
     let item: LibraryItem
-    let api: API
+    let store: Store
     let cache: LibraryThumbnails
+    let revision: UUID
     @State private var thumbnail: UIImage?
+    @State private var failed = false
 
     var body: some View {
         ZStack {
             Color(uiColor: .secondarySystemFill)
-            if let thumbnail {
+            if let thumbnail = thumbnail ?? cache.cached(item, store: store) {
                 Image(uiImage: thumbnail).resizable().scaledToFill()
+            } else if item.image && !failed {
+                ProgressView().controlSize(.small)
             } else {
                 Image(systemName: item.image ? "photo" : "doc")
                     .font(.title3).foregroundStyle(item.image ? Color.primary : Color.blue)
@@ -520,7 +545,7 @@ private struct LibraryIcon: View {
         .clipShape(.rect(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.10), lineWidth: 0.5) }
         .accessibilityHidden(true)
-        .task(id: item.id) {
+        .task(id: item.id + revision.uuidString) {
             guard item.image else { return }
             #if DEBUG && targetEnvironment(simulator)
             if CommandLine.arguments.contains("-previewLibrary") {
@@ -528,11 +553,20 @@ private struct LibraryIcon: View {
                 return
             }
             #endif
-            do {
-                let image = try await cache.thumbnail(item.id, api: api)
-                try Task.checkCancellation()
-                thumbnail = image
-            } catch { if !Task.isCancelled { thumbnail = nil } }
+            failed = false
+            for attempt in 0...1 {
+                do {
+                    if attempt > 0 { try await Task.sleep(for: .milliseconds(600)) }
+                    let image = try await cache.thumbnail(item, store: store)
+                    try Task.checkCancellation()
+                    thumbnail = image
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    if let status = (error as? APIError)?.statusCode, (400..<429).contains(status) { break }
+                }
+            }
+            failed = true
         }
     }
 }

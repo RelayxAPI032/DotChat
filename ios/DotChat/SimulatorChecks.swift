@@ -221,6 +221,26 @@ import ImageIO
         }
         let bytes = try await api.raw("/library/file", query: ["id": item.id])
         guard image == bytes else { throw APIError("资料库副本与源文件不一致") }
+        let cold = Store(api: api)
+        let icon = try await LibraryThumbnails().thumbnail(item, store: cold)
+        let preview = try await api.libraryImage(item.id, thumbnail: false)
+        let small = try await LibraryContent.read(preview, item: item)
+        guard item.photoSource?.chat == chatID, icon.size.width == 160, small.image?.size.width == 1600,
+              preview.count < image.count else { throw APIError("资料库实际缩略图或预览尺寸错误") }
+        let status: TitleStatus = try await api.get("/titles")
+        guard status.model == "codex-review" else { throw APIError("标题模型没有独立配置") }
+        for _ in 0..<40 {
+            let progress: TitleStatus = try await api.get("/titles")
+            if progress.pending == 0 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let organized: LibraryPage = try await api.get("/library", query: ["q": "资料库联调"])
+        guard organized.items.contains(where: { $0.id == item.id && $0.title == "资料库联调" }) else {
+            throw APIError("生图标题未更新")
+        }
+        let custom: TitleStatus = try await api.post("/titles", TitleRequest(action: "settings", enabled: true,
+            model: "relay-demo", instructions: "整理成简短标题"))
+        guard custom.model == "relay-demo" else { throw APIError("无法独立更换标题模型") }
         let picture = try await LibraryContent.read(bytes, item: item)
         guard let display = picture.image, picture.bytes == bytes else { throw APIError("无法预览图像") }
         let stroke = LibraryStroke(points: [.zero, CGPoint(x: 1, y: 1)], ink: .red, width: 0.05)

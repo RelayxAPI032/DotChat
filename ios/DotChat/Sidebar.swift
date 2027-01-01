@@ -13,6 +13,8 @@ struct Sidebar: View {
     @State private var searchOpen = false
     @State private var renaming: Chat?
     @State private var deleting: Chat?
+    @State private var organizing: Chat?
+    @State private var titleRequest: String?
     @State private var title = ""
     @FocusState private var searching: Bool
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -101,6 +103,31 @@ struct Sidebar: View {
                 }
             }
             .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.utf16.count > 180)
+        }
+        .confirmationDialog("整理这条对话的标题？", isPresented: Binding(
+            get: { organizing != nil }, set: { if !$0 { organizing = nil } }
+        ), titleVisibility: .visible, presenting: organizing) { chat in
+            Button("整理标题") { titleRequest = chat.id }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("用「自定义」中的标题模型整理对话和近期生图，最多 50 项。只发送文字片段，会额外使用模型额度。保留手动命名。")
+        }
+        .task(id: titleRequest) {
+            guard let id = titleRequest else { return }
+            defer { if titleRequest == id { titleRequest = nil } }
+            do {
+                let status: TitleStatus = try await store.api.post("/titles", TitleRequest(action: "organize", id: id))
+                guard !Task.isCancelled else { return }
+                if status.pending > 0 {
+                    store.error = "已提交整理任务，进度可在「自定义 → 整理标题」中查看。"
+                } else if status.failed > 0 {
+                    store.error = "整理失败，请在「自定义 → 整理标题」检查模型设置。"
+                } else if status.completed == 0 {
+                    store.error = "这条对话没有需要整理的标题。"
+                }
+            } catch {
+                if !Task.isCancelled { store.error = TitleStatus.issue(error) }
+            }
         }
         .confirmationDialog(
             "从 DotChat 删除这条对话？",
@@ -337,6 +364,9 @@ struct Sidebar: View {
                 title = chat.title
                 renaming = chat
             }
+            Button("整理标题", systemImage: "wand.and.stars") {
+                organizing = chat
+            }.disabled(chat.busy || titleRequest != nil || store.api.token.isEmpty)
             Button(chat.archived ? "取消归档" : "归档", systemImage: "archivebox") {
                 var updated = chat
                 updated.archived.toggle()

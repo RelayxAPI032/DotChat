@@ -123,16 +123,21 @@ jobs:
             sleep 3
             xcrun simctl io "$device" screenshot "build/Screenshots/chat-$mode.png"
           done
-          for screen in Sidebar Pair Dots Settings Waiting ImageEdit Phone Reminders DotsKeyboard Images Templates Tasks Library LibraryImage LibraryText Customize Explore; do
+          for screen in Sidebar Pair Dots Settings Waiting ImageEdit Phone Reminders DotsKeyboard Images Templates Tasks Library LibraryImage LibraryText Customize Titles Explore; do
             case "$screen" in
               Images|Templates|Tasks|Library|LibraryImage|LibraryText|Customize|Explore) mode=dark ;;
               *) mode=light ;;
             esac
             xcrun simctl ui "$device" appearance "$mode"
             args=("-preview$screen")
+            if [[ "$screen" == Titles ]]; then args+=(-previewCustomize); fi
             if [[ "$screen" == LibraryImage || "$screen" == LibraryText ]]; then args+=(-previewLibrary); fi
             launch=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" "${args[@]}" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
-            if [[ "$screen" == DotsKeyboard ]]; then sleep 7; else sleep 4; fi
+            if [[ "$screen" == DotsKeyboard ]]; then
+              sleep 4
+              xcrun simctl io "$device" screenshot "build/Screenshots/DotsClosed.png"
+              sleep 4
+            else sleep 4; fi
             kill -0 "${launch##* }"
             xcrun simctl io "$device" screenshot "build/Screenshots/$screen.png"
           done

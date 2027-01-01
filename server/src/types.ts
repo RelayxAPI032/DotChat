@@ -5,6 +5,9 @@ export interface ModelOption {
 export interface Connector {
  id:string; name:string; description:string; isAccessible:boolean; isEnabled:boolean; installUrl?:string;
 }
+export interface TitleInput {
+ kind:'chat'|'image'; model:string; instructions:string; text:string;
+}
 export interface RunInput {
  id:string; threadId?:string; cwd:string; mode:Mode; model?:string; effort?:string;
  prompt:string; images:string[]; instructions?:string;
@@ -16,6 +19,7 @@ export type EngineEvent =
  | {type:'approval';id:string;text:string}
  | {type:'usage';text:string};
 export interface CodexEngine {
+ title?(input:TitleInput, signal:AbortSignal):Promise<string>;
  run(input:RunInput, emit:(event:EngineEvent)=>void):Promise<void>;
  interrupt(id:string):Promise<void>;
  steer(id:string,text:string):Promise<void>;

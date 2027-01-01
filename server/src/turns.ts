@@ -75,6 +75,7 @@ type Active = { c:Chat; m:Message; runId:string; completion?:Promise<void>; flus
 type Acceptance = {completion?:Promise<void>;assistantId?:string};
 type Submission = Pick<Send,'id'|'requestId'|'projectId'> & {mode?:Send['mode'];assistantId?:string};
 export class Turns {
+  titleNewChat?:(id:string)=>void;
   active = new Map<string,Active>();
   private preparing = new Map<string,{projectId:string;requestId:string;assistantId?:string;fingerprint:string;accepted:Promise<Acceptance>}>();
   dots:Dots;
@@ -272,7 +273,8 @@ export class Turns {
     finally { this.preparing.delete(s.id); }
   }
   private async accept(s:Send,digest:string,scheduled:boolean,project?:Project):Promise<Acceptance> {
-    const c=this.db.get(s.id)??chat(s.id,Array.from(s.text.trim()||s.attachments[0]?.name||'新对话').slice(0,36).join(''));
+    const previous=this.db.get(s.id);
+    const c=previous??chat(s.id,Array.from(s.text.trim()||s.attachments[0]?.name||'新对话').slice(0,36).join(''));
     const changed=c.projectId!==s.projectId;
     const uploads=s.attachments.some(a=>a.data!=null) ? [s.requestId] : [];
     const {input,user,m,rename}=await this.withUploads(s.id,uploads,async()=>{
@@ -316,6 +318,7 @@ export class Turns {
     const a:Active={c,m,runId:input.id,flush:()=>{}};
     this.active.set(c.id,a);
     a.completion=this.execute(a,input,s.text,scheduled);
+    if(!previous)void a.completion.then(()=>this.titleNewChat?.(c.id),()=>{});
     void a.completion.catch(()=>{}); // terminal error is persisted for the client
     return {completion:a.completion};
   }

@@ -1,6 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import { link, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -122,6 +123,45 @@ test('message uploads, generated images and original project files retain their 
   assert.deepEqual((await get('/library')).json().items, []);
   assert.equal(db.db.prepare('SELECT 1 FROM library_items').get(), undefined);
   assert.equal(await readFile(original, 'utf8'), 'workspace');
+});
+
+test('thumbnails and previews decode actual image turns and uploads while retaining private originals', async t => {
+  const {app, get, post, project} = await setup(t);
+  const input = await sharp({create: {width: 2400, height: 1200, channels: 3, background: 'blue'}}).png().toBuffer();
+  const data = input.toString('base64');
+  await writeFile(join(project, 'photo.png'), input);
+  const id = randomUUID(), assistantId = randomUUID();
+  const turn = {id, requestId: randomUUID(), assistantId, projectId: 'p', prompt: '画一张蓝色的图',
+    attachments: [{name:'参考图.png', data}, {name:'photo.png', path:'photo.png'}],
+    image: {name:'生成图像.png', data}};
+  assert.equal((await post(turn, '/image-message')).statusCode, 200);
+  assert.equal((await post({action:'upload', name:'单独上传.png', data})).statusCode, 200);
+  const items = (await get('/library?filter=images')).json().items;
+  assert.equal(items.length, 4);
+  const url = (key: string, size = 'thumb') => '/library/image?id=' + key + '&size=' + size;
+  assert.equal((await app.inject({url:url(items[0].id)})).statusCode, 401);
+  assert.equal((await get(url(items[0].id, 'unbounded'))).statusCode, 400);
+  for (const item of items) {
+    const thumb = await get(url(item.id));
+    assert.equal(thumb.statusCode, 200);
+    assert.equal(thumb.headers['content-type'], 'image/webp');
+    assert.equal(thumb.headers['cache-control'], 'no-store');
+    const info = await sharp(thumb.rawPayload).metadata();
+    assert.deepEqual([info.width, info.height], [160, 80]);
+    const preview = await get(url(item.id, 'preview'));
+    const large = await sharp(preview.rawPayload).metadata();
+    assert.deepEqual([large.width, large.height], [1600, 800]);
+    assert.deepEqual((await get('/library/file?id=' + item.id)).rawPayload, input);
+    if (item.name === 'photo.png') {
+      await rm(join(project, 'photo.png'));
+      assert.notEqual((await get(url(item.id))).statusCode, 200);
+    }
+    await post({action:'remove', id:item.id});
+    assert.equal((await get(url(item.id))).statusCode, 404);
+  }
+  await post({action:'upload', name:'损坏.png', data:encode('broken')});
+  const [broken] = (await get('/library')).json().items;
+  assert.equal((await get(url(broken.id))).statusCode, 415);
 });
 
 test('backfill reads old attachments once, preserves removal and never guesses a historical workspace path', async t => {
