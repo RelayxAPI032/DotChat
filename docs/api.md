@@ -128,6 +128,37 @@ files return 404, invalid queries 400 and missing authorization 401. Responses a
 application/octet-stream, and include Cache-Control private, max-age=86400 and
 X-Content-Type-Options nosniff.
 
+## Conversation and generated image titles
+
+Paired devices share the title settings. `GET /titles` and successful
+`POST /titles` return `{enabled,model,instructions,pending,completed,failed}`.
+The initial defaults are `true`, `"codex-review"` and `""`. The final three
+fields count outstanding, successful and failed model jobs for the current
+or most recent batch. Progress is in memory. Settings and titles persist.
+
+- Send `{action:"settings",enabled:Bool,model:String,instructions:String}` to
+  replace the settings and cancel pending work. Enter a provider model ID
+  (1–180 UTF-16 units without whitespace), independently of the chat picker.
+  Instructions are optional in content, up to 1000 UTF-16 units. Use the
+  empty string for the default style.
+- Send `{action:"organize"}` to fill up to 50 missing or fallback titles,
+  or `{action:"organize",id:UUID}` to regenerate a particular chat title
+  and up to 49 of its visible generated image titles. Explicit requests
+  work even when automatic naming is off. Poll GET for completion and
+  refresh the library. A busy queue or ineligible target returns 409.
+  Dot, archived chats and running chats are skipped. Manual chat names
+  are protected. Legacy chat names are eligible only if they still match
+  the original first-message prefix.
+
+When enabled, new chats and generated images are named asynchronously.
+The title model receives a short excerpt of the first user request or the
+corresponding image prompt and the configured style, without attachments.
+Each title can incur a separate model charge. A single worker uses fresh
+ephemeral, tool-isolated Codex sessions with a 20-second deadline. Missing
+isolation support or a failed model request uses a local fallback. Chat
+headers can include `titleSource` (`manual`, `auto`, or `fallback`). New titles
+use ordinary chat events without changing message history or chat order.
+
 ## Library
 
 Library requests require the same paired device authorization as chat. Paired
