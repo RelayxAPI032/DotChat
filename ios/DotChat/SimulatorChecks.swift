@@ -146,13 +146,23 @@ import ImageIO
             stage = "切换会话与生图指令"
             test.select(chat)
             guard test.draft == saved else { throw APIError("切换 Dot 丢失输入内容") }
-            test.draft = ""
-            try await Task.sleep(for: .milliseconds(200))
-            guard let editor = editor(), editor === chatEditor, editor.isFirstResponder, editor.text.isEmpty, editor.bounds.height <= 50 else {
-                throw APIError("切换后输入框未恢复单行状态")
+            try await wait("切回聊天后原草稿未显示") {
+                editor() === chatEditor && chatEditor.isFirstResponder && chatEditor.text == saved
             }
-            editor.insertText("/生图 ")
-            try await wait { test.imageMode && editor.text.isEmpty }
+            test.draft = ""
+            // Verify the rendered state, including after the keyboard transition.
+            // A fixed delay alone can race a frame on a slow simulator.
+            for _ in 0..<20 {
+                try await Task.sleep(for: .milliseconds(50))
+                if chatEditor.text.isEmpty && chatEditor.bounds.height <= 50 { break }
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            guard editor() === chatEditor, chatEditor.isFirstResponder, chatEditor.text.isEmpty,
+                  (44...50).contains(chatEditor.bounds.height) else {
+                throw APIError("输入框未复原，高度 \(chatEditor.bounds.height)，字数 \(chatEditor.textStorage.length)，焦点 \(chatEditor.isFirstResponder)，原输入框 \(editor() === chatEditor)")
+            }
+            chatEditor.insertText("/生图 ")
+            try await wait { test.imageMode && chatEditor.text.isEmpty }
             stage = "带参考图的中文组词与多行输入"
             guard let sample = UIImage(named: "DotMascot")?.pngData() else { throw APIError("缺少参考图") }
             test.attachments = [try await ImageGenService.reference(sample)]

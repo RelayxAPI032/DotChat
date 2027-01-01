@@ -4,6 +4,11 @@ import UIKit
 /// SwiftUI manages the bar. TextKit manages the editing session, including
 /// preedit text that must not be replaced while the keyboard is composing.
 struct ComposerInput: UIViewRepresentable {
+    private static let verticalInset: CGFloat = 11
+    static var singleLineHeight: CGFloat {
+        max(44, ceil(UIFont.preferredFont(forTextStyle: .body).lineHeight + 2 * verticalInset))
+    }
+
     let store: Store
     let chat: String
     let revision: Int
@@ -26,7 +31,7 @@ struct ComposerInput: UIViewRepresentable {
         view.backgroundColor = .clear
         view.textColor = .label
         view.textContainer.lineFragmentPadding = 0
-        view.textContainerInset = UIEdgeInsets(top: 11, left: 0, bottom: 11, right: 0)
+        view.textContainerInset = UIEdgeInsets(top: Self.verticalInset, left: 0, bottom: Self.verticalInset, right: 0)
         view.contentInsetAdjustmentBehavior = .never
         view.alwaysBounceVertical = false
         view.showsHorizontalScrollIndicator = false
@@ -46,6 +51,9 @@ struct ComposerInput: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, width > 0, let font = uiView.font else { return nil }
+        if uiView.textStorage.length == 0 {
+            return CGSize(width: width, height: Self.singleLineHeight)
+        }
         let insets = uiView.textContainerInset
         let maximum = ceil(font.lineHeight * CGFloat(maxLines) + insets.top + insets.bottom)
         // Avoid laying out an entire pasted document to measure a six-line viewport.
@@ -81,6 +89,7 @@ struct ComposerInput: UIViewRepresentable {
                 if switched || view.text != next.store.draft {
                     view.text = next.store.draft
                     view.selectedRange = NSRange(location: view.textStorage.length, length: 0)
+                    if view.textStorage.length == 0 { view.setContentOffset(.zero, animated: false) }
                     view.invalidateIntrinsicContentSize()
                 }
             }

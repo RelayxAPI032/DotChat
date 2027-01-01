@@ -565,6 +565,14 @@ private struct ComposerTextField: View {
         return store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex"
     }
 
+    // A restored multi-line TextKit layout can still report the previous chat's
+    // height in the same pass that SwiftUI applies an empty draft. Resolve this
+    // case from the model without constraining live marked text or dictation.
+    private var emptyHeight: CGFloat? {
+        guard store.draftStatus.isEmpty, !store.composing, !dictating else { return nil }
+        return ComposerInput.singleLineHeight
+    }
+
     var body: some View {
         let centered = !store.imageMode && store.current.id == "dots" && !focus.wrappedValue
         let short = verticalSize == .compact || typeSize.isAccessibilitySize
@@ -578,6 +586,7 @@ private struct ComposerTextField: View {
                 store.useImageCommand()
             }
         }
+        .frame(height: emptyHeight)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .overlay(alignment: centered ? .center : .leading) {
             if store.draftStatus.isEmpty && !store.composing {
