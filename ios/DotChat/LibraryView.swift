@@ -41,7 +41,7 @@ private struct LibraryQuery: Hashable {
 
 struct LibraryView: View {
     let store: Store
-    let menu, pair, files, chat: () -> Void
+    let menu, pair, files, chat, compose: () -> Void
 
     @State private var selection = 0
     @State private var search = ""
@@ -200,7 +200,7 @@ struct LibraryView: View {
     private var searchBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").font(.headline).foregroundStyle(.secondary)
-            TextField("搜索", text: $search)
+            TextField("搜索", text: $search, prompt: Text("搜索").foregroundStyle(.secondary))
                 .focused($focused).autocorrectionDisabled().textInputAutocapitalization(.never)
                 .submitLabel(.search).onSubmit { focused = false }
             if !search.isEmpty {
@@ -409,8 +409,7 @@ struct LibraryView: View {
                 try AttachmentImport.validate([file])
                 store.openFreshChat()
                 store.attachments = [file]
-                chat()
-                store.requestedInput += 1
+                compose()
             case .preview, .share:
                 let url = try await LibraryShare.write(bytes, name: item.name)
                 guard !Task.isCancelled else { LibraryShare.clean(url); return }

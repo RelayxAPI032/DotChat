@@ -143,6 +143,29 @@ class Connection {
   }
 }
 
+async function list(rpc: Connection, method: string, params: Obj): Promise<Obj[]> {
+  const result: Obj[] = []
+  let cursor: string | undefined
+  const seen = new Set<string>()
+  do {
+    const page: Obj = await rpc.call(method, { limit: 100, cursor, ...params })
+    result.push(...rows(page.data))
+    cursor = str(page.nextCursor)
+    if (!cursor || seen.has(cursor)) break
+    seen.add(cursor)
+  } while (seen.size < 10)
+  return result
+}
+
+async function availableApps(rpc: Connection, threadId?: string): Promise<Connector[]> {
+  const deadline = setTimeout(() => rpc.close(Error('插件目录请求超时')), 20_000)
+  try {
+    return connectors(await list(rpc, 'app/list', threadId ? {threadId, forceRefetch: true} : {}))
+  } finally {
+    clearTimeout(deadline)
+  }
+}
+
 const cancelError = () => Object.assign(Error('已停止生成'), { name: 'AbortError' })
 const clipped = (value: string, limit = 8192) => value.length > limit ? value.slice(0, limit) + '\n…（已截断）' : value
 
@@ -204,7 +227,7 @@ class Run {
   async execute(): Promise<void> {
     const { rpc, input } = this
     try {
-      await rpc.initialize()
+      await rpc.initialize(input.connector != null)
       const write = input.mode === 'workspace-write'
       const config = {
         model: input.model || undefined, cwd: input.cwd,
@@ -223,6 +246,15 @@ class Run {
       if (obj(thread.status).type === 'active') throw Error('该 Codex 会话正在运行')
       this.emit({ type: 'thread', threadId: this.thread })
       if (this.stopped) throw cancelError()
+      const mentions = []
+      if (input.connector) {
+        const {id, name} = input.connector
+        const apps = await availableApps(rpc, this.thread)
+        if (this.stopped) throw cancelError()
+        const selected = apps.find(app => app.id === id && app.name === name)
+        if (!selected?.isEnabled || !selected.isAccessible) throw Error('应用不可用，请在「探索」检查连接和授权。')
+        mentions.push({type: 'mention', name: selected.name, path: 'app://' + selected.id})
+      }
       const started = await rpc.call('turn/start', {
         ...config, threadId: this.thread, effort: input.effort || undefined,
         sandboxPolicy: write ? {
@@ -231,6 +263,7 @@ class Run {
         } : { type: 'readOnly', networkAccess: false },
         input: [
           { type: 'text', text: input.prompt, text_elements: [] },
+          ...mentions,
           ...input.images.map(path => path.startsWith('data:image/')
             ? { type: 'image', url: path } : { type: 'localImage', path }),
         ],
@@ -422,30 +455,10 @@ export class Codex implements CodexEngine {
     run.approve(approvalId, allow)
   }
 
-  private async list(rpc: Connection, method: string, params: Obj): Promise<Obj[]> {
-    const result: Obj[] = []
-    let cursor: string | undefined
-    const seen = new Set<string>()
-    do {
-      const page: Obj = await rpc.call(method, { limit: 100, cursor, ...params })
-      result.push(...rows(page.data))
-      cursor = str(page.nextCursor)
-      if (!cursor || seen.has(cursor)) break
-      seen.add(cursor)
-    } while (seen.size < 10)
-    return result
-  }
-
   async apps(): Promise<Connector[]> {
     return this.using(async rpc => {
-      const deadline = setTimeout(() => rpc.close(Error('插件目录请求超时')), 20_000)
-      try {
-        // Only the short-lived catalog process opts into experimental app/list.
-        await rpc.initialize(true)
-        return connectors(await this.list(rpc, 'app/list', {}))
-      } finally {
-        clearTimeout(deadline)
-      }
+      await rpc.initialize(true)
+      return availableApps(rpc)
     })
   }
 
@@ -458,7 +471,7 @@ export class Codex implements CodexEngine {
         .then(result => obj(result.config), () => ({} as Obj))
       const provider = str(config.model_provider)
       const params: Obj = { includeHidden: false }
-      const read = (options: Obj) => this.list(rpc, 'model/list', options)
+      const read = (options: Obj) => list(rpc, 'model/list', options)
       let data: Obj[]
       try {
         data = provider
@@ -475,7 +488,7 @@ export class Codex implements CodexEngine {
   async history(): Promise<{id:string, title:string, cwd:string}[]> {
     const data = await this.using(async rpc => {
       await rpc.initialize()
-      return this.list(rpc, 'thread/list', { sortKey: 'updated_at', archived: false })
+      return list(rpc, 'thread/list', { sortKey: 'updated_at', archived: false })
     })
     return data.filter(t => str(t.cwd) && str(t.id) && obj(t.status).type !== 'active').map(t => ({
       id: str(t.id), title: clipped(str(t.name) || str(t.preview) || 'Codex 对话', 100), cwd: str(t.cwd),

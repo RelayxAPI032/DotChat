@@ -130,7 +130,7 @@ jobs:
             esac
             xcrun simctl ui "$device" appearance "$mode"
             launch=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
-            sleep 4
+            if [[ "$screen" == DotsKeyboard ]]; then sleep 7; else sleep 4; fi
             kill -0 "${launch##* }"
             xcrun simctl io "$device" screenshot "build/Screenshots/$screen.png"
           done

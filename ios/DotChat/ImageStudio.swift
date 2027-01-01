@@ -225,7 +225,8 @@ struct ImageStudio: View {
                 }
                 .disabled(!idle)
                 .accessibilityLabel(search ? "切换到图像创作" : "搜索模板")
-                TextField(search ? "搜索" : "描述画面", text: $prompt.draft, axis: .vertical)
+                TextField(search ? "搜索" : "描述画面", text: $prompt.draft,
+                          prompt: Text(search ? "搜索" : "描述画面").foregroundStyle(.secondary), axis: .vertical)
                     .lineLimit(1...(compact ? 2 : 5))
                     .focused($focused)
                     .disabled(!idle)

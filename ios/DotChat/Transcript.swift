@@ -54,7 +54,7 @@ private struct MessageHistory: View {
         .contentMargins(.top, 14, for: .scrollContent)
         .task { if store.current.id == "dots" { await store.refreshLegacyDotZone() } }
         .scrollEdgeEffectStyle(.soft, for: .top)
-        .contentMargins(.bottom,12,for:.scrollContent)
+        .contentMargins(.bottom, store.current.id == "dots" ? 20 : 12, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize,axes:.vertical)
         .defaultScrollAnchor(.bottom,for:.initialOffset)

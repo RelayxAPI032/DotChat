@@ -12,11 +12,10 @@ struct SidebarMenuButton: View {
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 5) {
-                Capsule().frame(width: 18, height: 2)
-                Capsule().frame(width: 11, height: 2)
+                Capsule().fill(Color(uiColor: .label)).frame(width: 18, height: 2)
+                Capsule().fill(Color(uiColor: .label)).frame(width: 11, height: 2)
             }
             .frame(width: 24, height: 24)
-            .foregroundStyle(Color.primary)
         }
         .accessibilityLabel("打开侧边栏")
     }

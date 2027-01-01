@@ -767,3 +767,19 @@ test('an in-flight image reserves both IDs and a scoped stop cancels the pair be
  assert.equal(runs.length,0);
  await assert.rejects(access(join(turns.dir,'uploads',id,assistantId)));
 });
+
+test('explicit connector is scoped to this request, not replayed chat context', async t => {
+ const {post,send,turns,runs,finish}=await setup(t);
+ const mention='[$Calendar](app://calendar)';
+ for(const text of [mention+' 查找日程','上一条用了 '+mention,'继续']) {
+   assert.equal((await post('/send',{...send,requestId:randomUUID(),text})).statusCode,200);
+   const active=turns.active.get(send.id)!;
+   finish();
+   await active.completion;
+   turns.db.link(send.id,null);
+ }
+ assert.deepEqual(runs[0]!.connector,{id:'calendar',name:'Calendar'});
+ assert.equal(runs[1]!.connector,undefined);
+ assert.equal(runs[2]!.connector,undefined);
+ assert.ok(runs[2]!.prompt.includes(mention));
+});

@@ -241,7 +241,7 @@ private struct Home: View {
             ScheduledTasks(store: store, menu: menu, pair: pair)
         case .library:
             LibraryView(store: store, menu: menu, pair: pair, files: { leavePage(.panel(.files)) },
-                        chat: { leavePage(.chat) })
+                        chat: { leavePage(.chat) }, compose: { leavePage(.compose) })
         case .customize:
             CustomizePage(store: store, menu: menu, plugins: { leavePage(.page(.explore)) }, pair: pair)
         case .explore:
@@ -265,7 +265,9 @@ private struct Home: View {
         case "pair": leavePage(.panel(.pair))
         case "images": leavePage(.page(.images))
         case "tasks": leavePage(.page(.tasks))
-        case "projects": leavePage(.panel(.projects))
+        case "projects":
+            if dots && !unpaired { store.openFreshChat() }
+            leavePage(.panel(.projects))
         case "files": leavePage(.panel(.files))
         case "reminders": leavePage(.panel(.reminders))
         case "phone": leavePage(.panel(.phone))
@@ -278,7 +280,12 @@ private struct Home: View {
             guard id.hasPrefix("remote:") else { return }
             if store.imageMode { store.openFreshChat() }
             let mention = String(id.dropFirst("remote:".count))
-            if !store.draft.hasPrefix(mention) { store.draft = mention + " " + store.draft }
+            var body = store.draft
+            if body.hasPrefix("[$"), let end = body.range(of: #"\]\(app://[A-Za-z0-9._-]{1,160}\)(?=\s|$)"#, options: .regularExpression),
+               !body[..<end.lowerBound].contains("]"), !body[..<end.lowerBound].contains("\n") {
+                body = String(body[end.upperBound...].drop(while: { $0 == " " }))
+            }
+            store.draft = mention + " " + body
             leavePage(.compose)
         }
     }
@@ -564,9 +571,18 @@ private struct Home: View {
                                    text: user ? "第 \(index / 2 + 1) 天的计划是什么？" : "上午整理资料，下午留出半小时复盘。", created: now - Int64(36 - index) * 60_000)
                 }
                 Task {
-                    try? await Task.sleep(for: .milliseconds(650))
+                    for _ in 0..<2 {
+                        try? await Task.sleep(for: .milliseconds(600))
+                        editing = true
+                        try? await Task.sleep(for: .milliseconds(450))
+                        store.draft = "把下午的复盘改到三点。\n再帮我安排半小时散步吧。"
+                        try? await Task.sleep(for: .milliseconds(400))
+                        editing = false
+                        store.draft = ""
+                    }
+                    try? await Task.sleep(for: .milliseconds(600))
                     editing = true
-                    try? await Task.sleep(for: .milliseconds(650))
+                    try? await Task.sleep(for: .milliseconds(450))
                     store.draft = "把下午的复盘改到三点。\n再帮我安排半小时散步吧。"
                 }
             }
@@ -658,7 +674,12 @@ private struct Home: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { if !assistant { conversationToolbar } }
                 .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
-                .safeAreaInset(edge: .top, spacing: 0) { if assistant { dotHeader } }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if assistant {
+                        dotHeader
+                            .background(Color(uiColor: .systemBackground).ignoresSafeArea(edges: .top))
+                    }
+                }
         }
         .modifier(ComposerMenuOverlay())
     }

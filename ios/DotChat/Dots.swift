@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-private struct DotsProfile: Codable, Equatable, Sendable {
+struct DotsProfile: Codable, Equatable, Sendable {
     var name: String?
     var role: String
     var user: String
@@ -10,7 +10,7 @@ private struct DotsProfile: Codable, Equatable, Sendable {
     let revision: Int
 }
 
-private struct DotsConfiguration: Decodable, Sendable {
+struct DotsConfiguration: Decodable, Sendable {
     let profile: DotsProfile
     let tasks: [DotsTask]
 
@@ -21,7 +21,7 @@ private struct DotsConfiguration: Decodable, Sendable {
     }
 }
 
-private struct DotsTask: Identifiable, Decodable, Sendable {
+struct DotsTask: Identifiable, Decodable, Sendable {
     let id: String
     let revision: Int
     let title, prompt, cron, timezone: String
@@ -40,7 +40,7 @@ private struct DotsTask: Identifiable, Decodable, Sendable {
     }
 }
 
-private struct TaskChange: Encodable, Sendable {
+struct TaskChange: Encodable, Sendable {
     enum Action: String, Encodable, Sendable { case create, update, pause, resume, run, delete }
     let action: Action
     let id: String?

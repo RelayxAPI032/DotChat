@@ -172,7 +172,7 @@ struct PluginCatalog: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("搜索插件", text: $query).focused($searching).submitLabel(.search)
+                    TextField("搜索插件", text: $query, prompt: Text("搜索插件").foregroundStyle(.secondary)).focused($searching).submitLabel(.search)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
                     if !query.isEmpty {
                         Button("清除搜索", systemImage: "xmark.circle.fill") { query = "" }

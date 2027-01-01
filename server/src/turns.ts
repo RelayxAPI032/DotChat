@@ -277,6 +277,9 @@ export class Turns {
     const uploads=s.attachments.some(a=>a.data!=null) ? [s.requestId] : [];
     const {input,user,m,rename}=await this.withUploads(s.id,uploads,async()=>{
       const input=await this.prepare(s,project);
+      // Never derive a connector from history, attachment names or scheduled prompts.
+      const mention = !scheduled && /^(?:请联网搜索并核实最新信息，附上来源链接。\n\n)?\[\$([^\]\r\n]{1,140})\]\(app:\/\/([a-zA-Z0-9._-]{1,160})\)(?=\s|$)/u.exec(s.text.trimStart());
+      if (mention) input.connector = {name: mention[1]!, id: mention[2]!};
       if(this.closed) fail(503,'服务正在关闭');
       if(this.db.receipt(s.requestId)?.cancelled)fail(410,'此消息已取消');
       if(changed) input.threadId=undefined;
@@ -289,7 +292,7 @@ export class Turns {
         m.replyTo=user.id;
         if(s.sentAt)user.created=Math.min(s.sentAt,user.created);
       }
-      const direct=c.id==='dots'&&!scheduled&&!s.attachments.length;
+      const direct=c.id==='dots'&&!scheduled&&!input.connector&&!s.attachments.length;
       const rename=direct?this.dots.extractRename(s.text):undefined;
       if(direct&&!rename)m.proposal=this.dots.propose(s.text);
       Object.assign(c,{model:s.model,effort:s.effort,projectId:s.projectId,mode:scheduled?c.mode:s.mode,

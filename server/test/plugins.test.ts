@@ -65,3 +65,40 @@ test('connector listing requires pairing, suppresses provider errors and can ref
   assert.deepEqual(success.json(),[{id:'test',name:'Documents',description:'',isEnabled:true,isAccessible:false}])
   assert.equal(calls,2)
 })
+
+test('Codex rechecks app authorization for this thread before delivering a structured mention', async t => {
+  const engine = new Codex(process.execPath, ['--input-type=commonjs', '-e', String.raw`
+    const assert = require('node:assert/strict')
+    const send = value => process.stdout.write(JSON.stringify(value)+'\n')
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id,method,params} = JSON.parse(line)
+      const reply = result => send({id,result})
+      if (method === 'initialize') {
+        assert.equal(params.capabilities.experimentalApi, true)
+        return reply({})
+      }
+      if (method === 'initialized') return
+      if (method === 'thread/start') return reply({thread:{id:'chat',cwd:process.cwd()}})
+      if (method === 'app/list') {
+        assert.equal(params.threadId, 'chat')
+        assert.equal(params.forceRefetch, true)
+        return reply({data:[
+          {id:'abc',name:'Drive',isEnabled:true,isAccessible:true},
+          {id:'disabled',name:'Drive',isEnabled:false,isAccessible:true},
+          {id:'revoked',name:'Drive',isEnabled:true,isAccessible:false}
+        ]})
+      }
+      assert.equal(method, 'turn/start')
+      assert.deepEqual(params.input[1], {type:'mention',name:'Drive',path:'app://abc'})
+      assert.equal(params.sandboxPolicy.type,'readOnly')
+      reply({turn:{id:'turn'}})
+      send({method:'turn/completed',params:{threadId:'chat',turnId:'turn',turn:{id:'turn',status:'completed',items:[]}}})
+    })
+  `])
+  t.after(() => engine.close())
+  const run = (id:string,name='Drive') => engine.run({id,cwd:process.cwd(),prompt:'test',mode:'read-only',
+    images:[],connector:{id,name}},()=>{})
+  await run('abc')
+  for (const id of ['disabled','revoked','unknown']) await assert.rejects(run(id), /应用不可用/)
+  await assert.rejects(run('abc','Mail'), /应用不可用/)
+})

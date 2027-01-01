@@ -212,6 +212,7 @@ import ImageIO
     private static func checkSidebar(_ api: API, chatID: String, image: Data) async throws {
         let apps: [AppConnector] = try await api.get("/plugins")
         guard apps.first?.available == true else { throw APIError("未读到可用的测试插件") }
+        try await checkSchedule(api)
         let images: LibraryPage = try await api.get("/library", query: ["filter": "images"])
         guard let item = images.items.first(where: { $0.chatId == chatID && $0.image }) else {
             throw APIError("未找到生成的图像")
@@ -228,6 +229,25 @@ import ImageIO
         guard starred.ok, saved.items.first?.id == file.id, saved.items.first?.favorite == true, removed.ok else {
             throw APIError("资料库收藏或移除失败")
         }
+    }
+
+    private static func checkSchedule(_ api: API) async throws {
+        guard let template = ScheduleTemplate.suggestions.first else { throw APIError("缺少任务模板") }
+        let profile: DotsConfiguration = try await api.get("/dots")
+        // Keep this fixture away from a real firing time on the test runner.
+        let schedule = "0 \((Calendar.current.component(.hour, from: .now) + 2) % 24) * * *"
+        let create = TaskChange(action: .create, id: nil, revision: nil, title: template.title,
+                                prompt: template.prompt, cron: schedule, timezone: TimeZone.current.identifier)
+        let _: Ack = try await api.post("/dots/task", create)
+        let after: DotsConfiguration = try await api.get("/dots")
+        guard let task = after.tasks.first(where: { $0.title == template.title && $0.enabled }),
+              after.tasks.count == profile.tasks.count + 1 else { throw APIError("任务创建失败") }
+        let _: Ack = try await api.post("/dots/task", TaskChange(action: .pause, id: task.id, revision: task.revision))
+        let paused: DotsConfiguration = try await api.get("/dots")
+        guard let updated = paused.tasks.first(where: { $0.id == task.id && !$0.enabled }) else { throw APIError("暂停任务失败") }
+        let _: Ack = try await api.post("/dots/task", TaskChange(action: .delete, id: updated.id, revision: updated.revision))
+        let final: DotsConfiguration = try await api.get("/dots")
+        guard final.tasks.count == profile.tasks.count else { throw APIError("任务删除失败") }
     }
 
     private static func editor() -> UITextView? {

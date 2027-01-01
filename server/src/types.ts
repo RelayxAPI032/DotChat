@@ -8,6 +8,7 @@ export interface Connector {
 export interface RunInput {
  id:string; threadId?:string; cwd:string; mode:Mode; model?:string; effort?:string;
  prompt:string; images:string[]; instructions?:string;
+ connector?:Pick<Connector,"id"|"name">;
 }
 export type EngineEvent =
  | {type:'thread';threadId:string}
