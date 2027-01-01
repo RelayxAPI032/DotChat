@@ -230,6 +230,8 @@ import ImageIO
         }
         guard let field = editor() else { throw APIError("找不到输入框") }
         let revision = store.draftRevision
+        // Simulate the user placing the caret after the restored text.
+        field.selectedRange = NSRange(location: prefix.utf16.count, length: 0)
         field.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0))
         store.deepThinking.toggle()
         try await Task.sleep(for: .milliseconds(100))
@@ -237,7 +239,11 @@ import ImageIO
             throw APIError("拼音被页面刷新打断")
         }
         field.insertText("拼")
-        try await wait("\(prefix)未提交候选词") { store.draft == prefix + "拼" && !store.composing }
+        do {
+            try await wait { store.draft == prefix + "拼" && field.text == store.draft && !store.composing }
+        } catch {
+            throw APIError("\(prefix)未提交候选词，输入长度 \(field.textStorage.length)，草稿长度 \(store.draft.utf16.count)，光标 \(field.selectedRange.location)，组词 \(field.markedTextRange != nil)，焦点 \(field.isFirstResponder)，原输入框 \(editor() === field)")
+        }
         var expected = prefix + "拼"
         var last = ContinuousClock.now
         for index in 0..<96 {

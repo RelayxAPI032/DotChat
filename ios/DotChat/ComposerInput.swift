@@ -160,12 +160,26 @@ private final class ComposerTextView: UITextView {
     var compositionChanged: ((UITextView) -> Void)?
     private(set) var changingMarkedText = false
 
-    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
-        // UIKit may deliver a change before the marked range is installed.
+    override func insertText(_ text: String) {
+        // A candidate replaces the marked range. UIKit can call the delegate
+        // while that range still exists and omit a final change notification.
+        guard markedTextRange != nil, !changingMarkedText else {
+            super.insertText(text)
+            return
+        }
         changingMarkedText = true
-        super.setMarkedText(markedText, selectedRange: selectedRange)
+        super.insertText(text)
         changingMarkedText = false
         compositionChanged?(self)
+    }
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        // UIKit may deliver a change before the marked range is installed.
+        let nested = changingMarkedText
+        changingMarkedText = true
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+        changingMarkedText = nested
+        if !nested { compositionChanged?(self) }
     }
 
     override func unmarkText() {
