@@ -49,9 +49,10 @@ struct MessageComposer: UIViewControllerRepresentable {
     final class Coordinator: NSObject, MFMessageComposeViewControllerDelegate {
         let finish: @MainActor (String?) -> Void
         init(_ finish: @escaping @MainActor (String?) -> Void) { self.finish = finish }
-        @MainActor func messageComposeViewController(_ controller: MFMessageComposeViewController,
+        nonisolated func messageComposeViewController(_ controller: MFMessageComposeViewController,
                                                      didFinishWith result: MessageComposeResult) {
-            finish(result == .failed ? "短信发送失败，请检查号码和蜂窝网络。" : nil)
+            let issue = result == .failed ? "短信发送失败，请检查号码和蜂窝网络。" : nil
+            Task { @MainActor [finish] in finish(issue) }
         }
     }
     func makeCoordinator() -> Coordinator { Coordinator(finish) }
