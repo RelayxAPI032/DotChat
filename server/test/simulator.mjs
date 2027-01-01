@@ -22,6 +22,11 @@ const engine = {
     if (input.prompt === '整段推送') {
       if(input.model!=='relay-demo'||input.effort!=='persistent')throw Error('Model or effort mismatch');
       emit({type:'delta',text:'收到。即使整段到达，也要逐字显示。👨‍👩‍👦 让我们检查输入、输出、换行和回复工具栏。\n\n**检查完成**'});
+    } else if (input.prompt.startsWith('周日的安排是什么？')) {
+      const refs=JSON.parse(input.prompt.split('\n\n附件路径：')[1]);
+      if (refs.length !== 1 || !refs[0].endsWith('/计划.txt')) throw Error('Missing library document');
+      const lines=readFileSync(refs[0],'utf8').split('\n');
+      emit({type:'delta',text:lines[1]});
     } else if (input.prompt === '测试审批') {
       if (!input.threadId || !steered) throw Error('Missing thread or instruction');
       emit({type:'approval',id:'confirm',text:'确认模拟操作？'});

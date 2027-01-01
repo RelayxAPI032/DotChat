@@ -480,7 +480,7 @@ struct ImageLightbox: View {
         .accessibilityLabel(savedID == current ? "已保存" : "保存到相册")
     }
 
-    nonisolated private static func savePhoto(_ data: Data) async throws {
+    nonisolated static func savePhoto(_ data: Data) async throws {
         let access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard access == .authorized || access == .limited else { throw APIError("请在系统设置中允许 DotChat 向相册添加照片。") }
         try await PHPhotoLibrary.shared().performChanges {
@@ -554,7 +554,7 @@ private struct PhotoPage: View {
     }
 }
 
-private struct ZoomableImageView: UIViewRepresentable {
+struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced

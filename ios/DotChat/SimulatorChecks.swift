@@ -200,6 +200,8 @@ import ImageIO
                   let info = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
                   info[kCGImagePropertyPixelWidth] as? Int == 4096, info[kCGImagePropertyPixelHeight] as? Int == 3072
             else { throw APIError("原图尺寸或缩略图异常") }
+            stage = "资料库文档预览与附带原文提问"
+            try await checkLibraryQuestion(test, api: api)
             stage = "解除配对"
             test.disconnect()
             let _: Ack = try await api.post("/logout",[String:String]())
@@ -219,6 +221,11 @@ import ImageIO
         }
         let bytes = try await api.raw("/library/file", query: ["id": item.id])
         guard image == bytes else { throw APIError("资料库副本与源文件不一致") }
+        let picture = try await LibraryContent.read(bytes, item: item)
+        guard let display = picture.image, picture.bytes == bytes else { throw APIError("无法预览图像") }
+        let stroke = LibraryStroke(points: [.zero, CGPoint(x: 1, y: 1)], ink: .red, width: 0.05)
+        let resized = try await LibraryStroke.render(display, size: CGSize(width: 128, height: 96), strokes: [stroke])
+        guard UIImage(data: resized)?.size == CGSize(width: 128, height: 96) else { throw APIError("图像副本尺寸错误") }
         let data = Data("文件内容".utf8)
         let added: Ack = try await api.post("/library", LibraryMutation(action: "upload", name: "待办.txt", data: data.base64EncodedString()))
         let page: LibraryPage = try await api.get("/library", query: ["filter": "all", "q": "待办"])
@@ -229,6 +236,28 @@ import ImageIO
         guard starred.ok, saved.items.first?.id == file.id, saved.items.first?.favorite == true, removed.ok else {
             throw APIError("资料库收藏或移除失败")
         }
+    }
+
+    private static func checkLibraryQuestion(_ store: Store, api: API) async throws {
+        let original = Data("周六去图书馆\n周日读书会".utf8)
+        let _: Ack = try await api.post("/library", LibraryMutation(action: "upload", name: "计划.txt", data: original.base64EncodedString()))
+        let page: LibraryPage = try await api.get("/library", query: ["q": "计划.txt"])
+        guard let item = page.items.first, !item.image else { throw APIError("未找到新上传的文档") }
+        let data = try await api.raw("/library/file", query: ["id": item.id])
+        let document = try await LibraryContent.read(data, item: item)
+        guard document.text == String(decoding: original, as: UTF8.self), !document.truncated else {
+            throw APIError("资料库文档预览不一致")
+        }
+        let previous = store.current
+        let draft = store.draft
+        let file = await LibraryShare.attachment(document.bytes, name: item.name)
+        try store.useLibraryFiles([file], question: "周日的安排是什么？")
+        try await wait("文档提问未返回") { !store.current.busy && store.messages.last?.text == "周日读书会" }
+        guard store.current.id != previous.id, store.messages.first?.files == [item.name] else {
+            throw APIError("文档提问未携带附件")
+        }
+        store.select(previous)
+        guard store.draft == draft else { throw APIError("文档提问覆盖了原草稿") }
     }
 
     private static func checkSchedule(_ api: API) async throws {

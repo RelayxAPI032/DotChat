@@ -1,5 +1,4 @@
 import PhotosUI
-import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -13,6 +12,9 @@ struct LibraryItem: Decodable, Identifiable, Sendable {
     var date: Date { Date(timeIntervalSince1970: Double(created) / 1000) }
     var displayName: String { title.isEmpty ? name : title }
     var removal: String { chatId == nil ? "删除文件" : "从资料库移除" }
+    var removalWarning: String {
+        chatId == nil ? "“\(displayName)”将从服务器资料库永久删除。" : "移除“\(displayName)”后，原对话及其附件仍会保留。"
+    }
 }
 
 struct LibraryPage: Decodable, Sendable {
@@ -55,7 +57,9 @@ struct LibraryView: View {
     @State private var importing = false
     @State private var choosingPhoto = false
     @State private var photo: PhotosPickerItem?
-    @State private var preview: URL?
+    @State private var preview: LibraryItem?
+    @State private var exit: LibraryExit?
+    @State private var loadedQuery: LibraryQuery?
     @State private var sharing: LibraryShare?
     @State private var operation: Task<Void, Never>?
     @State private var alert: String?
@@ -101,6 +105,8 @@ struct LibraryView: View {
             }
             .task(id: query) {
                 guard !unpaired else { return }
+                if loadedQuery == query { return }
+                loadedQuery = nil
                 entries = []
                 next = nil
                 failure = nil
@@ -120,9 +126,7 @@ struct LibraryView: View {
                 Button(item.removal, role: .destructive) { remove(item) }
                 Button("取消", role: .cancel) {}
             } message: { item in
-                Text(item.chatId == nil
-                     ? "“\(item.displayName)”将从服务器资料库永久删除。"
-                     : "移除“\(item.displayName)”后，原对话及其附件仍会保留。")
+                Text(item.removalWarning)
             }
             .alert("资料库", isPresented: Binding(
                 get: { alert != nil }, set: { if !$0 { alert = nil } }
@@ -139,9 +143,11 @@ struct LibraryView: View {
         .onChange(of: photo) { _, value in
             if let value { photo = nil; upload(.photo(value)) }
         }
-        .quickLookPreview($preview)
-        .onChange(of: preview) { old, current in
-            if let old, current != old { LibraryShare.clean(old) }
+        .fullScreenCover(item: $preview, onDismiss: finishPreview) { item in
+            LibraryPreview(item: item, store: store, save: save) { destination in
+                exit = destination
+                preview = nil
+            }
         }
         .sheet(item: $sharing) { document in
             LibraryActivity(url: document.url).ignoresSafeArea()
@@ -158,7 +164,7 @@ struct LibraryView: View {
                         Text(title).font(.body.weight(.medium))
                             .foregroundStyle(active || contrast == .increased ? Color.primary : Color.secondary)
                             .padding(.horizontal, 16).frame(minHeight: 44)
-                            .background(Color.primary.opacity(active ? 0.2 : 0), in: .capsule)
+                            .background(Color.primary.opacity(active ? 0.25 : 0), in: .capsule)
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -217,7 +223,7 @@ struct LibraryView: View {
     private var results: some View {
         List {
             ForEach(ordered) { item in
-                Button { fetch(item, action: .preview) } label: {
+                Button { focused = false; preview = item } label: {
                     row(item)
                 }
                 .buttonStyle(.plain)
@@ -333,13 +339,16 @@ struct LibraryView: View {
         #if DEBUG && targetEnvironment(simulator)
         if CommandLine.arguments.contains("-previewLibrary") {
             entries = Self.sample
+            loadedQuery = requested
+            if CommandLine.arguments.contains("-previewLibraryImage") { preview = entries.first }
+            if CommandLine.arguments.contains("-previewLibraryText") { preview = entries.first { !$0.image } }
             return
         }
         #endif
         do {
             let page: LibraryPage = try await store.api.get("/library", query: requested.parameters(cursor: cursor))
             guard requestID == key, requested == query, !Task.isCancelled else { return }
-            if cursor == nil { entries = page.items }
+            if cursor == nil { entries = page.items; loadedQuery = requested }
             else {
                 var seen = Set(entries.map(\.id))
                 entries.append(contentsOf: page.items.filter { seen.insert($0.id).inserted })
@@ -388,15 +397,34 @@ struct LibraryView: View {
                 throw APIError("文件名过长或含有不支持的字符，请重命名后重试。")
             }
             try await save(LibraryMutation(action: "upload", name: name, data: data))
-            let previous = query
-            search = ""
-            selection = 0
-            sortByName = false
-            if previous == query { await load() }
+            await showAddedFile()
         }
     }
 
-    private enum FileAction { case preview, share, compose }
+    private func showAddedFile() async {
+        let previous = query
+        search = ""
+        selection = 0
+        sortByName = false
+        if previous == query { await load() }
+    }
+
+    // UIKit must finish closing the detail before we dismiss the library itself.
+    private func finishPreview() {
+        let destination = exit
+        exit = nil
+        switch destination {
+        case .sent: chat()
+        case .draft: compose()
+        case .original(let item): openChat(item)
+        case .changed: Task { await load() }
+        case .added:
+            Task { await showAddedFile() }
+        case nil: break
+        }
+    }
+
+    private enum FileAction { case share, compose }
 
     private func fetch(_ item: LibraryItem, action: FileAction) {
         perform {
@@ -406,15 +434,12 @@ struct LibraryView: View {
             case .compose:
                 let file = await LibraryShare.attachment(bytes, name: item.name)
                 try Task.checkCancellation()
-                try AttachmentImport.validate([file])
-                store.openFreshChat()
-                store.attachments = [file]
+                try store.useLibraryFiles([file])
                 compose()
-            case .preview, .share:
+            case .share:
                 let url = try await LibraryShare.write(bytes, name: item.name)
                 guard !Task.isCancelled else { LibraryShare.clean(url); return }
-                if action == .preview { preview = url }
-                else { sharing = LibraryShare(url: url) }
+                sharing = LibraryShare(url: url)
             }
         }
     }
@@ -512,7 +537,7 @@ private struct LibraryIcon: View {
     }
 }
 
-private struct LibraryShare: Identifiable {
+struct LibraryShare: Identifiable {
     let url: URL
     var id: URL { url }
 
@@ -543,7 +568,7 @@ private struct LibraryShare: Identifiable {
     }
 }
 
-private struct LibraryActivity: UIViewControllerRepresentable {
+struct LibraryActivity: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> UIActivityViewController {
         UIActivityViewController(activityItems: [url], applicationActivities: nil)

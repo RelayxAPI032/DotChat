@@ -24,7 +24,7 @@ private struct StudioStyle: Identifiable, Sendable {
     ]
 }
 
-@MainActor @Observable private final class StudioPrompt: DictationDraft {
+@MainActor @Observable final class MediaPrompt: DictationDraft {
     let dictationID = UUID().uuidString
     var draft = ""
     var error: String?
@@ -40,7 +40,7 @@ struct ImageStudio: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var verticalSize
     @State private var templates = false
-    @State private var prompt = StudioPrompt()
+    @State private var prompt = MediaPrompt()
     @State private var dictation = Dictation()
     @State private var search = true
     @State private var selected: StudioStyle?
