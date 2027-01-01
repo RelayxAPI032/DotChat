@@ -3,7 +3,7 @@ name: DotChat
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v*', 'server-v*']
   workflow_dispatch:
     inputs:
       screenshots:
@@ -41,6 +41,7 @@ jobs:
 
   ios:
     name: iPhone IPA
+    if: github.ref_type != 'tag' || !startsWith(github.ref_name, 'server-v')
     runs-on: macos-26
     timeout-minutes: 24
     steps:
@@ -168,9 +169,43 @@ jobs:
         run: |
           bash smoke.sh "$DOTCHAT_SIMULATOR" io.dotchat.mobile
 
+  publish-server:
+    name: Publish Linux server only
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'server-v')
+    needs: server
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify server version and publish the tested Linux package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#server-v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(node -p "require('./server/package.json').version")" = "$version"
+          file="DotChat-v$version-linux.tar.gz"
+          root="DotChat-v$version"
+          git archive --format=tar.gz --prefix="$root/" "$GITHUB_SHA" -- server deploy docs/deploy.md docs/api.md README.md > "$file"
+          tar -xzf "$file"
+          for script in "$root"/deploy/*.sh; do bash -n "$script"; done
+          test -s "$root/server/package-lock.json"
+          test -s "$root/deploy/update.sh"
+          sha256sum "$file" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$tag" "$file" SHA256SUMS.txt --verify-tag --latest=false \
+            --title "DotChat Linux v$version" \
+            --notes "仅更新 Linux 后端，保留现有 iPhone 客户端。请先核对 SHA256SUMS.txt，备份后参照[部署指南](https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/deploy.md)执行部署包内的 deploy/update.sh。"
+
   publish:
     name: Publish iPhone and Linux packages
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: [server, ios]
     runs-on: ubuntu-latest
     timeout-minutes: 5
