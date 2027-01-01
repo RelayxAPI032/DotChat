@@ -31,6 +31,7 @@ struct Chat: Codable, Identifiable, Hashable, Sendable {
     var mode = "read-only"
     var model = ""
     var effort = ""
+    var timezone: String?
     var busy: Bool { status == "running" || status == "approval" }
 }
 struct MessageMedia: Codable, Hashable, Sendable {
@@ -57,6 +58,7 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
     var role: String
     var text: String
     var created: Int64
+    var replyTo: String?
     var tools: [String] = []
     var diff = ""
     var usage = ""
@@ -77,6 +79,8 @@ struct ImageMessageRequest: Encodable, Sendable {
     let id, requestId, assistantId, prompt, model, projectId: String
     let attachments: [Attachment]
     let image: Attachment
+    var sentAt: Int64?
+    var repliedAt: Int64?
 }
 
 struct ImageTurn: Sendable {
@@ -90,7 +94,12 @@ struct ImageTurn: Sendable {
 }
 struct RemoteThread: Codable, Identifiable, Sendable { var id: String; var title: String; var projectId: String }
 struct Snapshot: Codable, Sendable { var projects: [Project]; var chats: [Chat] }
-struct Page: Codable, Sendable { var messages: [Message]; var more: Bool; var seq: Int }
+struct Page: Codable, Sendable {
+    var messages: [Message]
+    var more: Bool
+    var seq: Int
+    var historyRevision: Int?
+}
 struct Frame: Codable, Sendable {
     var seq: Int
     var type: String
@@ -99,4 +108,5 @@ struct Frame: Codable, Sendable {
     var messageId: String?
     var text: String?
     var chat: Chat?
+    var historyRevision: Int?
 }

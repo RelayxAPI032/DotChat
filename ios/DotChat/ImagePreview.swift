@@ -192,6 +192,15 @@ private actor ThumbnailDecoder {
         thumbnails.removeObject(forKey: key)
     }
 
+    func forget(_ source: PhotoSource) {
+        releaseLocal(source)
+        let key = source.id as NSString
+        originals.removeObject(forKey: key)
+        syncedOriginals.removeObject(forKey: key)
+        thumbnails.removeObject(forKey: key)
+        previews.removeObject(forKey: key)
+    }
+
     func seed(_ image: GeneratedImage, for source: PhotoSource) {
         let original = ImageOriginal(.bytes(image.bytes))
         if image.bytes.count > ImageGenService.maxBytes {

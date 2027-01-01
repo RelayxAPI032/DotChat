@@ -361,7 +361,7 @@ private struct ProfileEditor: View {
             } header: {
                 Text("默认时区")
             } footer: {
-                Text("新建任务将使用此时区。已有任务保留原来的时区。")
+                Text("Dot 对话时间和新建任务使用此时区。已有任务和 iPhone 提醒保留原来的时区。")
             }
         }
         .privacySensitive()
@@ -572,17 +572,23 @@ private struct ScheduleEditor: View {
     }
 }
 
-struct DotsProposal: View {
+struct DotsProposal<Actions: View>: View {
     let api: API
     let json: String
+    @ViewBuilder let actions: () -> Actions
 
     var body: some View {
         if let proposal = try? JSONDecoder().decode(Proposal.self, from: Data(json.utf8)),
            UUID(uuidString: proposal.id) != nil {
             ProposalReview(api: api, proposal: proposal).id(proposal.id)
+                .contextMenu {
+                    Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = proposal.body }
+                    actions()
+                }
         } else {
             Label("无法读取这项建议，请重新发送。", systemImage: "exclamationmark.triangle")
                 .foregroundStyle(.secondary)
+                .contextMenu { actions() }
         }
     }
 }
@@ -617,7 +623,6 @@ private struct ProposalReview: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: proposal.body)
                     .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
                 if let detail = proposal.detail, !detail.isEmpty {
                     Text(verbatim: detail)
                         .font(.subheadline)

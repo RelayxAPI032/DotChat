@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @MainActor private final class AppearanceAnimator {
     private var animator: UIViewPropertyAnimator?
@@ -53,11 +54,12 @@ import UIKit
 }
 
 @main struct DotChatApp: App {
+    @UIApplicationDelegateAdaptor(DotAppDelegate.self) private var delegate
+
     @State private var store = Store(api: API(url: URL(string: "https://example.invalid")!, token: ""))
     @State private var restoring = true
     @State private var systemInteraction = false
     @State private var viewingPhoto = false
-    @State private var resetOnReturn = false
     @State private var homeGeneration = 0
     @AppStorage("appearance") private var appearance = "auto"
     @State private var appearanceAnimator = AppearanceAnimator()
@@ -102,17 +104,10 @@ import UIKit
             }
             .onChange(of: phase) { _, p in
                 if p == .background {
-                    resetOnReturn = !systemInteraction && !viewingPhoto
                     store.disconnect()
                     return
                 }
-                // Returning from the background usually passes through inactive.
-                // A permission alert or Control Center alone never arms this reset.
-                if resetOnReturn {
-                    resetOnReturn = false
-                    store.openFreshChat()
-                    homeGeneration += 1
-                }
+                // Preserve Home, its sheets, composer and scroll position until process exit.
                 if p == .active {
                     appearanceAnimator.apply(appearance)
                     store.start()
@@ -137,6 +132,7 @@ import UIKit
             fresh.draftAttachments = old.draftAttachments
         }
         old.disconnect()
+        DotPush.shared.bind(api, restoring: restoringDevice)
         if !restoringDevice {
             restoring = false
             systemInteraction = false
@@ -151,7 +147,7 @@ import UIKit
 }
 
 enum Panel: String, Identifiable {
-    case pair, settings, files, dots, projects, history, images
+    case pair, settings, files, dots, reminders, phone, projects, history, images
     var id: String { rawValue }
 }
 
@@ -205,7 +201,7 @@ private struct Home: View {
             return
         }
         if restoring { deferredPanel = target; return }
-        panel = unpaired ? .pair : target
+        panel = unpaired && target != .reminders && target != .phone ? .pair : target
     }
 
     private func requestPairing() {
@@ -297,8 +293,14 @@ private struct Home: View {
 
         private func tabItem(_ destination: Destination, _ asset: String, _ size: CGFloat, _ label: String) -> some View {
             Button { chooseTab(destination) } label: {
-                Image(asset).renderingMode(.template).resizable().scaledToFit()
-                    .frame(width: size, height: size)
+                VStack(spacing: 1) {
+                    Image(asset).renderingMode(.template).resizable().scaledToFit()
+                        .frame(width: size, height: destination == .assistant ? 19 : size)
+                    if destination == .assistant {
+                        Text(verbatim: label).font(.caption2.weight(.semibold)).lineLimit(1)
+                            .minimumScaleFactor(0.8).frame(maxWidth: 63)
+                    }
+                }
                     .foregroundStyle(activeBarTab == destination ? Color.primary : Color.secondary)
                     .frame(width: 72, height: 40)
                     .contentShape(Rectangle().inset(by: -2))
@@ -323,6 +325,8 @@ private struct Home: View {
                     Spacer()
                     Menu {
                         Button("Dot 设置", systemImage: "slider.horizontal.3") { show(.dots) }
+                        Button("iPhone 提醒", systemImage: "bell") { show(.reminders) }
+                        Button("iPhone 操作", systemImage: "iphone") { show(.phone) }
                         Divider()
                         modelControls
                     } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
@@ -426,20 +430,32 @@ private struct Home: View {
                 })
         }
         .onAppear { if dots { tab = .assistant } }
-        .onChange(of:restoring) { _, active in if !active { finishRestoration() } }
+        .onChange(of:restoring) { _, active in if !active { finishRestoration(); followShortcut() } }
+        .onChange(of: DotRoute.shared.request, initial: true) { followShortcut() }
         .onChange(of:store.current.id) { _,id in
             if id == "dots" && tab == .chats { tab = .assistant }
             if id != "dots" && tab == .assistant { tab = .chats }
         }
         .onChange(of:store.requestedInput) { editing = true }
         .onChange(of:open) { _,value in if value { editing = false } }
+        .sheet(item: $store.smsDraft) { draft in
+            MessageComposer(draft: draft) { result in
+                store.smsDraft = nil
+                if let result { store.error = result }
+            }.ignoresSafeArea()
+        }
         .sheet(item:$panel) { target in
             switch target {
             case .pair: PairingView { api in panel = nil; connect(api) }
             case .files: FileBrowser(api:store.api,projects:store.projects) { project,path in
                 store.attach(project,path:path); panel = nil
             }
-            case .dots: DotsSettings(api:store.api).onDisappear { store.synchronize() }
+            case .dots: DotsSettings(api:store.api).onDisappear {
+                store.synchronize()
+                Task { await store.refreshLegacyDotZone() }
+            }
+            case .reminders: DotReminders(zone: store.dotTimeZone)
+            case .phone: PhoneActions(store: store)
             case .history: ImportList(store:store)
             case .projects: projectOptions
             case .settings, .images: EmptyView()
@@ -457,11 +473,14 @@ private struct Home: View {
                 open = true
             }
             if CommandLine.arguments.contains("-previewPair") { panel = .pair }
+            if CommandLine.arguments.contains("-previewPhone") { panel = .phone }
+            if CommandLine.arguments.contains("-previewReminders") { panel = .reminders }
             if CommandLine.arguments.contains("-previewDots") {
                 chooseTab(.assistant)
+                let now = Int64(Date.now.timeIntervalSince1970 * 1000)
                 store.messages = [
-                    Message(id:"dotUser",role:"user",text:"一起整理一下这周的计划吧。",created:0),
-                    Message(id:"dotReply",role:"assistant",text:"好呀，我们把这周最重要的三件事排在前面。\n\n| 时间 | 计划 | 预计用时 |\n| --- | --- | ---: |\n| 周一上午 | 整理项目资料 | 45 分钟 |\n| 周三下午 | 跟进团队反馈 | 30 分钟 |\n| 周五下午 | 回顾本周进展 | 20 分钟 |\n\n周末先留空，给自己一点休息的时间。",created:1)
+                    Message(id:"dotUser",role:"user",text:"一起整理一下这周的计划吧。",created:now - 10_000),
+                    Message(id:"dotReply",role:"assistant",text:"好呀，我们把这周最重要的三件事排在前面。\n\n| 时间 | 计划 | 预计用时 |\n| --- | --- | ---: |\n| 周一上午 | 整理项目资料 | 45 分钟 |\n| 周三下午 | 跟进团队反馈 | 30 分钟 |\n| 周五下午 | 回顾本周进展 | 20 分钟 |\n\n周末先留空，给自己一点休息的时间。",created:now)
                 ]
             }
             if CommandLine.arguments.contains("-previewWaiting") {
@@ -504,6 +523,14 @@ private struct Home: View {
         } message: { Text(store.error ?? "") }
     }
 
+    private func followShortcut() {
+        guard !restoring, let destination = DotRoute.shared.request else { return }
+        DotRoute.shared.request = nil
+        open = false
+        chooseTab(.assistant)
+        panel = destination == .phone ? .phone : nil
+    }
+
     private func conversation(_ assistant:Bool) -> some View {
         NavigationStack {
             Transcript(store: store, systemInteraction: $viewingPhoto)
@@ -535,7 +562,7 @@ private struct Home: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { if !assistant { conversationToolbar } }
                 .toolbar(assistant ? .hidden : .visible, for: .navigationBar)
-                .overlay(alignment: .top) { if assistant { dotHeader } }
+                .safeAreaInset(edge: .top, spacing: 0) { if assistant { dotHeader } }
         }
         .modifier(ComposerMenuOverlay())
     }

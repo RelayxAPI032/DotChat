@@ -8,6 +8,7 @@ import {extname,resolve,sep, isAbsolute, parse} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {Auth} from './auth.js';
+import {registerPush,type Provider} from './push.js';
 import {Database,chat,message} from './database.js';
 import {fileRoutes,type Project} from './files.js';
 import {Turns,idSchema,fail,attachmentSchema,attachedMessage} from './turns.js';
@@ -16,6 +17,7 @@ import {effortFallback,picker} from './models.js';
 
 const imageMessageSchema=z.strictObject({
   id:idSchema,requestId:z.uuid(),assistantId:z.uuid().optional(),
+  sentAt:z.number().int().positive().optional(),repliedAt:z.number().int().positive().optional(),
   prompt:z.string().trim().min(1).max(150000),model:z.string().trim().max(180).default(''),
   projectId:z.string().max(128).default(''),
   attachments:z.array(attachmentSchema.strict()).max(12).default([]),
@@ -25,7 +27,7 @@ const imageMessageSchema=z.strictObject({
   })
 }).refine(s=>s.requestId.toLowerCase()!==s.assistantId?.toLowerCase());
 
-export async function createApp(dataDir:string,engine:CodexEngine,config:unknown=[],models:string[]=[]){
+export async function createApp(dataDir:string,engine:CodexEngine,config:unknown=[],models:string[]=[],provider?:Provider){
   const fallback = effortFallback(process.env.DOTCHAT_MODEL_EFFORTS);
   mkdirSync(dataDir,{recursive:true,mode:0o700});
   const dir=realpathSync(dataDir);
@@ -58,7 +60,8 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
       else if(client.readyState===1)client.send(packet);
     }
   }
-  const turns=new Turns(dir,db,engine,projects,push);
+  const notify=registerPush(app,auth,provider);
+  const turns=new Turns(dir,db,engine,projects,push,notify);
   const heartbeat=setInterval(()=>{
     for(const [client,bearer] of clients){
       if(!auth.valid(bearer))client.close(1008);
@@ -90,7 +93,27 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   app.get('/messages',async req=>{
     const {id,before}=z.object({id:idSchema,before:z.string().optional()}).parse(req.query);
     turns.active.get(id)?.flush();
-    return {...db.page(id,before),seq};
+    return {...db.page(id,before),seq,historyRevision:id==='dots' ? db.get(id)?.historyRevision??0 : undefined};
+  });
+  app.post('/dots/message/delete',async req=>{
+    const {messageId}=z.strictObject({messageId:z.uuid()}).parse(req.body);
+    if(turns.busy('dots'))fail(409,'请等 Dot 本轮对话结束后再删除');
+    const row=db.getMessage('dots',messageId);
+    if(!row)return ok;
+    if(row.proposal)turns.dots.discardPendingProposal(row.proposal);
+    const revision=db.removeDotMessage(row);
+    push({type:'messageDeleted',chatId:'dots',messageId,historyRevision:revision});
+    // Only the private upload directory belongs to the message. Project
+    // attachments are references and must never be removed from the project.
+    if(row.files.length){
+      const folder=resolve(dir,'uploads','dots',messageId);
+      try {
+        if(realpathSync(folder)===folder)rmSync(folder,{recursive:true,force:true});
+      } catch(error) {
+        if((error as NodeJS.ErrnoException).code!=='ENOENT')console.error('Dot 消息附件清理失败');
+      }
+    }
+    return ok;
   });
   app.get('/upload',async(req,reply)=>{
     const {chatId,messageId,index}=z.object({
@@ -137,7 +160,13 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
         const assistant=attachedMessage('assistant','',assistantId,[image]);
         if(model)assistant.model=model;
         const c=db.get(id)??{...chat(id,Array.from(prompt).slice(0,36).join('')),projectId};
-        if(id==='dots')c.title=turns.dots.name;
+        if(id==='dots'){
+          c.title=turns.dots.name;
+          c.timezone=turns.dots.timezone;
+          assistant.replyTo=user.id;
+          if(s.sentAt)user.created=Math.min(s.sentAt,user.created);
+          if(s.repliedAt)assistant.created=Math.max(user.created,Math.min(s.repliedAt,assistant.created));
+        }
         Object.assign(c,{status:'completed',updated:Date.now(),archived:false});
         db.transaction(()=>{
           if(db.receipt(requestId)?.cancelled)fail(410,'此消息已取消');

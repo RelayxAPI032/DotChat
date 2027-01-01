@@ -4,12 +4,12 @@ All timestamps are integer milliseconds. All ids strings. Swift records in ios/D
 - GET /state -> {projects:[Project],chats:[Chat],seq:Int} includes fixed id "dots".
 - GET /models -> [{id:string,efforts:string[],isDefault?:boolean,defaultEffort?:string,displayName?:string}]. Only the first two fields are required. Preserve all effort IDs as returned, in catalog order. An empty list means the server has no advertised levels for this model. Use the empty string to let Codex inherit an unspecified model or effort. Send IDs, never display labels. Codex reads the provider and any model_catalog_json itself. The server reads only the model defaults from config/read and the public picker fields of model/list.
 - DOTCHAT_MODELS optionally limits the picker to comma-separated model IDs in the configured order. If a relay model lacks catalog metadata, set DOTCHAT_MODEL_EFFORTS='{"relay-a":["low","high"],"relay-b":["medium"]}' in the service environment, using only levels the relay actually supports. These arrays are fallback values only. They never extend a nonempty catalog list or expand the allowlist. Restart after changing environment variables.
-- GET /messages?id=chatId&before=optionalMessageId -> {messages:[Message],more:Bool,seq:Int} ascending, latest 50.
-- POST /send {id:chatId,requestId:UUID,text,model,effort,mode,projectId,attachments:[{name,path?,data?}]} -> Ack. Client generates chat UUID on first send. Empty projectId uses isolated chat directory. mode read-only or workspace-write. Attachments use project-relative path or base64 data, max 12 MiB combined. Request ID doubles as user message ID.
+- GET /messages?id=chatId&before=optionalMessageId -> {messages:[Message],more:Bool,seq:Int,historyRevision?:Int} ascending, latest 50.
+- POST /send {id:chatId,requestId:UUID,text,model,effort,mode,projectId,sentAt?,attachments:[{name,path?,data?}]} -> Ack. Client generates chat UUID on first send. Empty projectId uses isolated chat directory. mode read-only or workspace-write. Attachments use project-relative path or base64 data, max 12 MiB combined. Request ID doubles as user message ID.
 - POST /chat {id,title?,pinned?,archived?,delete?,projectId?} -> Ack. POST /stop {id,requestId?:UUID} -> Ack. POST /approve {id,approvalId,allow:Bool} -> Ack.
 - POST /branch {id,messageId} -> new read-only Chat. Copies up to 50 entries through the selected assistant reply as text. Starts a fresh Codex thread on the next send, without files, tools or approvals. Messages may include an optional model string.
 - GET /search?q= -> [Chat]. GET /history -> [{id,title,projectId}]. POST /import {id} -> Chat.
-- WSS /events gives full JSON frames {seq:Int,type,chatId?,message?,messageId?,text?,chat?}. type ready means refresh /state and latest messages. chat replaces header, delete removes chat, message upserts full record, delta appends text for messageId. Ignore frames <= snapshot seq. HTTP snapshot on reconnect.
+- WSS /events gives full JSON frames {seq:Int,type,chatId?,message?,messageId?,text?,chat?,historyRevision?}. type ready means refresh /state and latest messages. chat replaces header, delete removes chat, messageDeleted removes one Dot message, message upserts full record, delta appends text for messageId. Ignore frames <= snapshot seq. HTTP snapshot on reconnect.
 - GET /files and /file with projectId,path for listing or download. POST /file with projectId,path,action and optional data,destination,overwrite,expectedModified.
 - POST /steer {id,messageId,text} targets the in-flight assistant message and forwards a text-only turn/steer to Codex. A changed turn returns 409.
 - GET /dots and /dots/proposal?id=, POST /dots/profile, /dots/task, /dots/forget and /dots/confirm. Scheduled tasks use the Dots chat.
@@ -38,6 +38,42 @@ revision and broadcasts the updated chat header. The fixed chat ID remains "dots
 Direct rename messages without attachments complete locally. For creative naming requests the
 server consumes a final [[DOT_NAME:…]] line internally. Scheduled runs cannot rename Dot.
 
+## Dot completion notifications
+
+Authenticated POST /dots/push accepts {enabled:true,token,topic} or {enabled:false}
+and returns Ack. The token is the APNs token in lowercase hex. The topic must match
+the server's configured app bundle ID. Missing configuration or a topic mismatch
+returns 409. The server selects the APNs environment. Registration is per paired
+device. Logout, revocation and APNs 410 remove subscriptions. Completion of a Dot
+text turn, scheduled text result, direct rename or proposal triggers a generic
+notification with chatId "dots". No chat text is included. Local phone actions
+and image uploads do not trigger this event.
+
+## Dot message times and deletion
+
+Dot chat headers in /state and chat events carry the profile timezone. A timezone
+change broadcasts a new header. Clients can use GET /dots on older servers.
+Use the same zone for calendar days, relative day labels and local clock time.
+The first visible message, a change of day or a gap of at least five minutes
+starts a new group. Grouping never changes message order.
+
+Dot uses optional positive integer sentAt on /send and /image-message and repliedAt
+on /image-message, in Unix milliseconds. These display hints are capped at server
+acceptance time and excluded from request fingerprints. Missing values default to
+server creation time. An image reply cannot precede its prompt. A text reply starts
+as a placeholder. Its first public text replaces the placeholder via a full message
+event with updated created. Later deltas preserve that time. The optional assistant
+replyTo identifies the original user message even after it has been deleted.
+
+Authenticated POST /dots/message/delete {messageId:UUID} returns Ack, including
+when the row is already absent from Dot. A busy Dot turn returns 409. Each removal
+increments historyRevision on Dot message pages and emits a messageDeleted frame
+with chatId "dots", messageId and historyRevision. If a revision change was missed,
+reload the latest page without merging an older prefix. Pending proposal cards
+expire on deletion. Private uploads for the selected message are cleaned up on a
+best-effort basis. Project files, request receipts, other messages, confirmed tasks,
+memories, Codex threads and independently scheduled iPhone reminders are retained.
+
 ## Message images
 
 The iPhone contacts the configured image provider directly. It accepts an HTTPS image
@@ -52,7 +88,7 @@ Authenticated `POST /image-message` saves a client-generated image without invok
 or changing the chat's Codex thread. The request accepts only these fields.
 
 ```text
-{id, requestId, assistantId?, prompt, model?, projectId?, attachments?: [{name, path?, data?}], image: {name, data}}
+{id, requestId, assistantId?, prompt, model?, projectId?, sentAt?, repliedAt?, attachments?: [{name, path?, data?}], image: {name, data}}
 ```
 
 - `id` is a chat UUID or `"dots"`. The UUID `requestId` identifies the user message and deduplicates retries.

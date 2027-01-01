@@ -14,6 +14,7 @@ export const attachmentSchema = z.object({
 });
 const sendSchema = z.object({
   id:idSchema, requestId:z.uuid(), text:z.string().max(150000).default(''),
+  sentAt:z.number().int().positive().optional(),
   projectId:z.string().max(128).default(''), model:z.string().max(180).default(''),
   effort:z.string().max(32).default(''), mode:z.enum(['read-only','workspace-write']).default('read-only'),
   attachments:z.array(attachmentSchema).max(12).default([])
@@ -35,7 +36,7 @@ function trailingImageTurns(history:Message[]) {
     const reply=history[start-1];
     if(reply.role!=='assistant'||reply.text||!reply.media?.length)break;
     start--;
-    if(history[start-1]?.role!=='user')break;
+    if(history[start-1]?.role!=='user'||(reply.replyTo&&history[start-1].id!==reply.replyTo))break;
     start--;
   }
   return history.slice(start);
@@ -75,13 +76,14 @@ export class Turns {
   dots:Dots;
   closed=false;
   constructor(readonly dir:string,readonly db:Database,readonly engine:CodexEngine,
-      readonly projects:Project[],readonly push:(event:object)=>void) {
+      readonly projects:Project[],readonly push:(event:object)=>void,private readonly notify:()=>void=()=>{}) {
     const dot=db.get('dots')!;
     this.dots = new Dots(dir, async prompt=>{
       const c = this.db.get('dots')!;
       await this.submit({...c,requestId:randomUUID(),text:prompt,mode:'read-only'},true);
     },dot.title);
-    if(dot.title!==this.dots.name)db.save({...dot,title:this.dots.name});
+    if(dot.title!==this.dots.name||dot.timezone!==this.dots.timezone)
+      db.save({...dot,title:this.dots.name,timezone:this.dots.timezone});
   }
   project(id:string) {
     if(!id) return;
@@ -277,7 +279,12 @@ export class Turns {
       const user=attachedMessage('user',s.text,s.requestId,s.attachments,s.projectId);
       const m=message('assistant','');
       if(s.model)m.model=s.model;
-      if(c.id==='dots')c.title=this.dots.name;
+      if(c.id==='dots'){
+        c.title=this.dots.name;
+        c.timezone=this.dots.timezone;
+        m.replyTo=user.id;
+        if(s.sentAt)user.created=Math.min(s.sentAt,user.created);
+      }
       const direct=c.id==='dots'&&!scheduled&&!s.attachments.length;
       const rename=direct?this.dots.extractRename(s.text):undefined;
       if(direct&&!rename)m.proposal=this.dots.propose(s.text);
@@ -298,7 +305,7 @@ export class Turns {
     });
     this.push({type:'chat',chatId:c.id,chat:c});
     for(const msg of [user,m])this.push({type:'message',chatId:c.id,message:msg});
-    if(rename||m.proposal)return {};
+    if(rename||m.proposal){this.notify();return {};}
     const a:Active={c,m,runId:input.id,flush:()=>{}};
     this.active.set(c.id,a);
     a.completion=this.execute(a,input,s.text,scheduled);
@@ -306,6 +313,7 @@ export class Turns {
     return {completion:a.completion};
   }
   header(c:Chat) {
+    if(c.id==='dots')c.timezone=this.dots.timezone;
     c.updated=Date.now();
     this.db.save(c);
     this.push({type:'chat',chatId:c.id,chat:c});
@@ -336,9 +344,14 @@ export class Turns {
       clearTimeout(timer);
       timer=undefined;
       if(!pending)return;
+      // Replace the empty placeholder once, so live clients and history
+      // agree on when the first visible text arrived.
+      const firstReply=c.id==='dots'&&!m.text;
+      if(firstReply)m.created=Date.now();
       m.text+=pending;
       this.db.put(c.id,m);
-      this.push({type:'delta',chatId:c.id,messageId:m.id,text:pending});
+      if(firstReply)this.push({type:'message',chatId:c.id,message:m});
+      else this.push({type:'delta',chatId:c.id,messageId:m.id,text:pending});
       pending='';
     };
     const emit=(e:EngineEvent)=>{
@@ -365,6 +378,7 @@ export class Turns {
       a.flush();
       c.status='completed';
       if(c.id==='dots'){
+        if(!m.text)m.created=Date.now();
         const name=held.match(/\[\[DOT_NAME:([^\]\r\n]+)\]\]\s*$/u)?.[1];
         if(held.startsWith(prefix)){
           m.text=(m.text+held.replace(/\[\[DOT_NAME:[\s\S]*?(?:\]\]|$)/gu,'')).trimEnd();
@@ -377,6 +391,7 @@ export class Turns {
       }
     }catch(e){
       a.flush();
+      if(c.id==='dots'&&!m.text)m.created=Date.now();
       if(c.id==='dots'&&held&&!held.startsWith(prefix))m.text+=held;
       const stopped=e instanceof Error&&e.name==='AbortError';
       c.status=this.closed?'interrupted':stopped?'stopped':'failed';
@@ -389,6 +404,7 @@ export class Turns {
       this.active.delete(c.id);
       this.snapshot(a);
       this.header(c);
+      if(c.id==='dots'&&c.status==='completed'&&m.text.trim())this.notify();
     }
   }
   async approve(id:string,key:string,allow:boolean) {

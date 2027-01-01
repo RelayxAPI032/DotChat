@@ -5,13 +5,13 @@ import type { Mode } from './types.js';
 
 export interface Chat {
   id:string; title:string; projectId:string; pinned:boolean; archived:boolean; updated:number;
-  status:string; mode:Mode; model:string; effort:string;
+  status:string; mode:Mode; model:string; effort:string; timezone?:string; historyRevision?:number;
 }
 export interface MessageMedia {
   index:number; name:string; kind:'image'; projectId?:string; path?:string;
 }
 export interface Message {
-  media?:MessageMedia[];
+  media?:MessageMedia[]; replyTo?:string;
   id:string; role:string; text:string; created:number; tools:string[]; diff:string; usage:string;
   proposal?:string; model?:string; approvals:{id:string;text:string}[]; files:string[];
 }
@@ -48,6 +48,7 @@ export class Database {
         const last=this.page(c.id).messages.at(-1);
         if(last?.role==='assistant') {
           last.approvals=[];
+          if(c.id==='dots'&&!last.text)last.created=Date.now();
           last.text+='\n\n服务重启，任务已中断。请先核对已完成的操作。';
           this.put(c.id,last);
         }
@@ -72,6 +73,25 @@ export class Database {
     this.db.prepare('INSERT INTO chats(id,header) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET header=excluded.header').run(c.id,JSON.stringify(c));
   }
   remove(id:string) { this.db.prepare('DELETE FROM chats WHERE id=?').run(id); }
+  removeDotMessage(m:Message) {
+    return this.transaction(()=>{
+      // Legacy turns were inserted as consecutive pairs. Keep an orphaned
+      // reply from being associated with the preceding turn after deletion.
+      if(m.role==='user'){
+        const next=this.db.prepare('SELECT content FROM messages WHERE chat=? AND seq=(SELECT seq+1 FROM messages WHERE id=?)')
+          .get('dots',m.id);
+        if(next){
+          const reply=JSON.parse(String(next.content)) as Message;
+          if(reply.role==='assistant'&&!reply.replyTo)this.put('dots',{...reply,replyTo:m.id});
+        }
+      }
+      this.db.prepare('DELETE FROM messages WHERE chat=? AND id=?').run('dots',m.id);
+      const c=this.get('dots')!;
+      c.historyRevision=(c.historyRevision??0)+1;
+      this.save(c);
+      return c.historyRevision;
+    });
+  }
   thread(id:string) { return this.db.prepare('SELECT thread FROM chats WHERE id=?').get(id)?.thread as string|undefined|null; }
   findThread(thread:string) { return this.db.prepare('SELECT id FROM chats WHERE thread=?').get(thread)?.id as string|undefined; }
   link(id:string,thread:string|null) { this.db.prepare('UPDATE chats SET thread=? WHERE id=?').run(thread,id); }

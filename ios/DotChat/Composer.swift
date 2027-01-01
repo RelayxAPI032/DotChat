@@ -458,6 +458,8 @@ struct Composer: View {
             focus.wrappedValue = false
             UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.72)
             store.generateImage()
+        } else if store.handlePhoneCommand() {
+            focus.wrappedValue = false
         } else if store.api.token.isEmpty {
             requestPairing?()
         } else {

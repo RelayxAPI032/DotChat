@@ -85,6 +85,25 @@ import ImageIO
             stage = "项目文件"
             let data = try await api.raw("/file",query:["projectId":"demo","path":"demo.txt"])
             guard String(decoding:data,as:UTF8.self) == "sample" else { throw APIError("文件内容异常") }
+            stage = "Dot 本机指令识别"
+            guard case .countdown(_, 600)? = DotCommand.parse("小云，倒计时十分钟", name: "小云", zone: .gmt),
+                  case .alarm("起床", _)? = DotCommand.parse("明天早上七点叫我起床", name: "Dot", zone: .gmt),
+                  case .reminder("喝水", _, false)? = DotCommand.parse("十分钟后提醒我喝水", name: "Dot", zone: .gmt),
+                  case .shortcut("回家")? = DotCommand.parse("运行快捷指令「回家」", name: "Dot", zone: .gmt),
+                  case .sms("12345", "已到")? = DotCommand.parse("给12345发短信说已到", name: "Dot", zone: .gmt),
+                  case .push(true)? = DotCommand.parse("打开回复推送", name: "Dot", zone: .gmt),
+                  case nil = DotCommand.parse("不要打开回复推送", name: "Dot", zone: .gmt)
+            else { throw APIError("Dot 本机指令识别异常") }
+            stage = "Dot 跨日与时间间隔"
+            let clock = DotClock(zone: TimeZone(identifier: "Asia/Shanghai")!)
+            let midnight: Int64 = 16 * 3_600_000
+            guard clock.startsGroup(midnight, after: nil),
+                  clock.startsGroup(midnight, after: midnight - 1),
+                  !DotClock(zone: .gmt).startsGroup(midnight, after: midnight - 1),
+                  !clock.startsGroup(midnight + 299_999, after: midnight),
+                  clock.startsGroup(midnight + 300_000, after: midnight),
+                  clock.label(clock.date(midnight - 1), now: clock.date(midnight)) == "昨天 23:59"
+            else { throw APIError("Dot 消息时间分组错误") }
             stage = "Dots 记忆"
             guard let dots = test.chats.first(where:{$0.id=="dots"}) else { throw APIError("没有 Dots") }
             let ordinary = test.current

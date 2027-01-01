@@ -98,6 +98,18 @@ struct DraftStatus: Equatable, Sendable {
     let api: API
     var current = Chat(id: UUID().uuidString, title: "新对话")
     var chats: [Chat] = []
+    private var legacyDotZone: TimeZone?
+    var dotTimeZone: TimeZone {
+        let id = chats.first { $0.id == "dots" }?.timezone ?? (current.id == "dots" ? current.timezone : nil)
+        return id.flatMap { TimeZone(identifier: $0) } ?? legacyDotZone ?? .autoupdatingCurrent
+    }
+
+    func refreshLegacyDotZone() async {
+        struct Zone: Decodable, Sendable { let timezone: String }
+        guard !api.token.isEmpty, chats.first(where: { $0.id == "dots" })?.timezone == nil,
+              let profile: Zone = try? await api.get("/dots"), !Task.isCancelled else { return }
+        legacyDotZone = TimeZone(identifier: profile.timezone)
+    }
     var dotName: String {
         let title = current.id == "dots" ? current.title : chats.first { $0.id == "dots" }?.title
         let value = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -272,6 +284,8 @@ struct DraftStatus: Equatable, Sendable {
     var online = false
     var more = false
     var error: String?
+    var smsDraft: SMSDraft?
+    var phoneBusy = false
     @ObservationIgnored private var worker: Task<Void,Never>?
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
     @ObservationIgnored private var cached = false
@@ -280,6 +294,8 @@ struct DraftStatus: Equatable, Sendable {
     private var loading = false
     var readyForInput: Bool { !api.token.isEmpty && !current.busy && !generatingImage && delivery.pending[current.id] == nil }
     @ObservationIgnored private var floor = -1
+    @ObservationIgnored private var dotPageRevision = 0
+    @ObservationIgnored private var deletingDotMessages = Set<String>()
     @ObservationIgnored private var hasLivePage = false
     @ObservationIgnored private var streamRevision = 0
     @ObservationIgnored private var stateFloor = -1
@@ -404,7 +420,8 @@ struct DraftStatus: Equatable, Sendable {
                             let effort = b.effort != early.chat.effort ? b.effort : saved.effort
                             if effort != saved.effort { effortOverrides[b.id] = (saved.model, saved.effort, effort) }
                             let body = Outgoing(id:b.id, requestId:b.requestId, text:b.text, model:saved.model,
-                                                effort:effort, mode:b.mode, projectId:b.projectId, attachments:b.attachments)
+                                                effort:effort, mode:b.mode, projectId:b.projectId, attachments:b.attachments,
+                                                sentAt:b.sentAt)
                             early = PendingSend(body:body, chat:current, created:early.created,
                                                 failure:early.failure, automatic:early.automatic)
                             delivery.pending[b.id] = early
@@ -672,6 +689,15 @@ struct DraftStatus: Equatable, Sendable {
         current = updated
     }
     private func consume(_ f: Frame) {
+        if f.type == "messageDeleted", f.chatId == "dots", let id = f.messageId {
+            if current.id == "dots" {
+                if loading { queued.append(f); return }
+                guard f.seq > floor else { return }
+                floor = f.seq
+            }
+            removeDotMessage(id, revision: f.historyRevision)
+            return
+        }
         if let id = f.chat?.id ?? f.chatId, id != current.id { recentPages[id] = nil }
         if let c = f.chat {
             guard f.seq > stateFloor else { return }
@@ -778,7 +804,9 @@ struct DraftStatus: Equatable, Sendable {
             flow.offer(id:row.id, full:row.text, previous:last?.text ?? "")
         } else { flow.finish() }
         // Maintain already paged-in history when an overlapping snapshot arrives.
-        if let first = page.messages.first, page.more,
+        let historyChanged = current.id == "dots" && dotPageRevision != (page.historyRevision ?? 0)
+        if current.id == "dots" { dotPageRevision = page.historyRevision ?? 0 }
+        if !historyChanged, let first = page.messages.first, page.more,
            let index = messages.firstIndex(where:{ $0.id == first.id }) {
             messages = Array(messages.prefix(index)) + page.messages
         } else { messages = page.messages }
@@ -898,11 +926,65 @@ struct DraftStatus: Equatable, Sendable {
             defer { if generation == g { older = nil } }
             do {
                 let page: Page = try await api.get("/messages", query: ["id":id,"before":first.id])
-                guard generation == g, messages.first?.id == first.id else { return }
+                guard !Task.isCancelled, generation == g, messages.first?.id == first.id else { return }
+                if id == "dots", dotPageRevision != (page.historyRevision ?? 0) {
+                    synchronize()
+                    return
+                }
                 messages.insert(contentsOf: page.messages, at: 0)
                 more = page.more
-            } catch { if g == generation { self.error = error.localizedDescription } }
+            } catch { if !Task.isCancelled, g == generation { self.error = error.localizedDescription } }
         }
+    }
+
+    func canDeleteDotMessage(_ id: String) -> Bool {
+        let pendingImage = imageTurns["dots"]?.contains { $0.user.id == id || $0.assistant.id == id } ?? false
+        return readyForInput && !pendingImage
+    }
+
+    func deleteDotMessage(_ id: String) {
+        guard current.id == "dots", !discarded, messages.contains(where: { $0.id == id }) else { return }
+        guard canDeleteDotMessage(id) else { error = "请等本轮对话和图片同步结束后再删除。"; return }
+        guard deletingDotMessages.insert(id).inserted else { return }
+        Task {
+            defer { deletingDotMessages.remove(id) }
+            guard !discarded else { return }
+            do {
+                let ack: Ack = try await api.post("/dots/message/delete", ["messageId": id])
+                guard ack.ok else { throw APIError("服务器未确认删除。") }
+                removeDotMessage(id, revision: nil)
+                if !online || loading { synchronize() }
+            } catch {
+                if isUnauthorized(error) { invalidateAuthorization() }
+                else { self.error = "无法删除消息。\(error.localizedDescription)" }
+            }
+        }
+    }
+
+    private func removeDotMessage(_ id: String, revision: Int?) {
+        guard !discarded else { return }
+        if let revision, revision == dotPageRevision + 1 { dotPageRevision = revision }
+        if let turns = imageTurns["dots"] {
+            imageTurns["dots"] = turns.filter { $0.user.id != id && $0.assistant.id != id }
+            if imageTurns["dots"]?.isEmpty == true { imageTurns["dots"] = nil }
+        }
+        let row = (current.id == "dots" ? messages : recentPages["dots"]?.messages ?? []).first { $0.id == id }
+        if let row {
+            for source in PhotoSource.sent(row, chat: "dots") { imageCache.forget(source) }
+        }
+        recentPages["dots"] = nil
+        guard current.id == "dots" else { persist(); return }
+        deltas[id] = nil
+        if flow.activeID == id { flow.finish() }
+        if let index = messages.firstIndex(where: { $0.id == id }) {
+            if messages[index].role == "user", index + 1 < messages.count,
+               messages[index + 1].role == "assistant", messages[index + 1].replyTo == nil {
+                messages[index + 1].replyTo = id
+            }
+            messages.remove(at: index)
+            if messages.isEmpty && more { synchronize() }
+        }
+        persist()
     }
 
     private func delivered(_ requestID:String, in id:String) {
@@ -1100,6 +1182,7 @@ struct DraftStatus: Equatable, Sendable {
         let source = PhotoSource(chat: id, message: replyID, media: media)
         imageCache.seed(image, for: source)
         var reply = turn.assistant
+        if id == "dots" { reply.created = Int64(Date.now.timeIntervalSince1970 * 1000) }
         reply.text = ""
         reply.files = [name]
         reply.media = [media]
@@ -1111,6 +1194,8 @@ struct DraftStatus: Equatable, Sendable {
         }
         guard !api.token.isEmpty else { return }
         // Serialize image commits within this chat without delaying local display.
+        let timed = id == "dots" && chats.contains { $0.id == "dots" && $0.timezone != nil }
+        let replyTime = reply.created
         let priorUploads = uploads(in: id)
         let upload = Task { [weak self, api] in
             defer { self?.imageUploads[replyID] = nil }
@@ -1125,7 +1210,8 @@ struct DraftStatus: Equatable, Sendable {
             guard !Task.isCancelled else { return }
             let payload = ImageMessageRequest(id: id, requestId: turn.user.id, assistantId: replyID,
                 prompt: turn.user.text, model: turn.assistant.model ?? "gpt-image-1", projectId: turn.chat.projectId,
-                attachments: files, image: Attachment(name: name, data: encoded))
+                attachments: files, image: Attachment(name: name, data: encoded),
+                sentAt: timed ? turn.user.created : nil, repliedAt: timed ? replyTime : nil)
             // A failed best-effort upload never changes the locally rendered turn.
             let ack: Ack? = try? await api.post("/image-message", payload)
             guard !Task.isCancelled else { return }
@@ -1194,10 +1280,11 @@ struct DraftStatus: Equatable, Sendable {
            !selected.efforts.contains(current.effort) { current.effort = "" }
         if restored || pickedModel || current.updated > 0 { rememberModel(flush: false) }
         let c = current
+        let sent = Int64(Date.now.timeIntervalSince1970 * 1000)
         let body = Outgoing(id:c.id, requestId:UUID().uuidString, text:chatPrompt, model:c.model, effort:sendEffort,
-                            mode:c.mode, projectId:c.projectId, attachments:attachments)
+                            mode:c.mode, projectId:c.projectId, attachments:attachments, sentAt:c.id == "dots" ? sent : nil)
         effortOverrides[c.id] = body.effort == c.effort ? nil : (c.model, c.effort, body.effort)
-        let item = PendingSend(body:body, chat:c, created:Int64(Date().timeIntervalSince1970 * 1000))
+        let item = PendingSend(body:body, chat:c, created:sent)
         imageCache.seed(body.attachments, chat: body.id, message: body.requestId, project: body.projectId,
                         draft: draftAttachments)
         delivery.pending[c.id] = item

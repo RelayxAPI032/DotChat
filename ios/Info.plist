@@ -37,6 +37,8 @@
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
+    <key>NSAlarmKitUsageDescription</key>
+    <string>在你确认后设置系统闹钟或倒计时，到时由 iPhone 响铃。</string>
     <key>NSCameraUsageDescription</key>
     <string>用于扫描服务器配对码，或拍摄照片作为当前对话的附件。</string>
     <key>NSMicrophoneUsageDescription</key>

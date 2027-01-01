@@ -84,6 +84,22 @@ npm run pair -- --revoke 设备ID
 
 设备丢失且无法确认 ID 时，`npm run pair -- --revoke-all` 会撤销全部授权及未使用的配对码。可重启服务以断开现有连接。
 
+## 可选的 APNs 回复推送
+
+在 Apple Developer 中为明确的 App ID 启用 Push Notifications，并重新生成描述文件。给未签名 IPA 签名时必须保留与描述文件一致的 `aps-environment` 权限。未配置推送时仍可用聊天、本地提醒和闹钟。
+
+在服务账号的私有目录存放 Apple APNs 的 .p8 密钥，目录权限 700，文件权限 600。禁止把密钥放在项目或仓库中。将以下变量写入权限 600 的 `~/.config/dotchat/server.env`，替换为实际值。服务只支持一个环境和一个应用标识。
+
+```text
+DOTCHAT_APNS_KEY_FILE=/absolute/private/path/AuthKey.p8
+DOTCHAT_APNS_KEY_ID=Apple密钥ID
+DOTCHAT_APNS_TEAM_ID=Apple团队ID
+DOTCHAT_APNS_TOPIC=实际签名后的BundleID
+DOTCHAT_APNS_ENV=production
+```
+
+开发签名的 development 权限对应 sandbox，分发签名的 production 权限对应 production。允许服务通过 HTTPS 和 HTTP/2 访问对应的 Apple 推送域名。重启用户服务，在已配对手机的 Dot 右上角打开「iPhone 操作 → 回复完成时推送」。发送一条普通对话并在回复前锁屏，确认通知及点击跳转。APNs 仅尽力送达，订阅成功不能证明实际送达。保管好包含设备令牌的 auth.sqlite 和备份。
+
 ## 5. 备份、更新与排障
 
 等待当前任务结束。升级前先停止服务，完整备份数据目录和配置，随后重新启动。以下示例使用默认目录，备份包含私密数据，请妥善保管。

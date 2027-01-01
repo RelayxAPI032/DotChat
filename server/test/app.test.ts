@@ -10,7 +10,7 @@ import {createApp} from '../src/app.js';
 import {Database,chat,message} from '../src/database.js';
 import type {CodexEngine,RunInput} from '../src/types.js';
 
-async function setup(t:TestContext){
+async function setup(t:TestContext,provider?:import('../src/push.js').Provider){
  const root=await realpath(await mkdtemp(join(tmpdir(),'dotchat-app-')));
  const project=join(root,'project');
  await mkdir(project);
@@ -35,7 +35,7 @@ async function setup(t:TestContext){
    async history(){return [{id:'allowed',title:'导入',cwd:project},{id:'hidden',title:'隐藏',cwd:root}]},
    async read(id){assert.equal(id,'allowed');return [{role:'user',text:'导入测试'}]}
  };
- const {app,auth,turns}=await createApp(join(root,'data'),engine,[{id:'p',root:project,name:'项目',writable:true}]);
+ const {app,auth,turns}=await createApp(join(root,'data'),engine,[{id:'p',root:project,name:'项目',writable:true}],[],provider);
  t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true})});
  await app.ready();
  const pair=await app.inject({method:'POST',url:'/pair',payload:{code:auth.issue()}});
@@ -326,6 +326,92 @@ test('v1.1 requests survive migration, restart, cancelled submissions and deleti
  assert.equal((await post('/send',current)).statusCode,200);
  assert.equal(service.turns.db.list().length,1);
  assert.equal(calls,1);
+});
+
+test('Dot tracks send and first text times and deletes one message without replay',async t=>{
+ const {post,get,turns,app,headers,runs,finish}=await setup(t);
+ const profile=(await get('/dots')).json();
+ assert.equal((await post('/dots/profile',{...profile,timezone:'America/New_York'})).statusCode,200);
+ assert.equal((await get('/state')).json().chats[0].timezone,'America/New_York');
+ const payload={id:'dots',requestId:randomUUID(),sentAt:Date.now()-600000,text:'你好'};
+ const remove=(messageId:string)=>post('/dots/message/delete',{messageId});
+ const socket=await app.injectWS('/events',{headers});
+ const deleted:string[]=[];
+ socket.on('message',data=>{
+   const frame=JSON.parse(data.toString());
+   if(frame.type==='messageDeleted')deleted.push(frame.messageId);
+ });
+ try{
+   assert.equal((await post('/send',payload)).statusCode,200);
+   const active=turns.active.get('dots')!;
+   const [user,reply]=turns.db.page('dots').messages;
+   assert.equal(user.created,payload.sentAt);
+   assert.ok(reply.created-user.created>=600000);
+   assert.equal(reply.replyTo,user.id);
+   assert.equal((await remove(user.id)).statusCode,409);
+   finish(); await active.completion;
+   assert.equal(turns.db.getMessage('dots',reply.id)?.created,reply.created);
+   assert.equal((await remove(user.id)).statusCode,200);
+   assert.equal((await remove(user.id)).statusCode,200);
+   assert.equal((await post('/send',payload)).statusCode,200);
+   assert.equal(runs.length,1);
+   const page=(await get('/messages?id=dots')).json();
+   assert.equal(page.historyRevision,1);
+   assert.equal(page.messages.length,1);
+   assert.equal(page.messages[0].id,reply.id);
+   assert.equal((await remove(reply.id)).statusCode,200);
+   assert.equal(turns.db.page('dots').messages.length,0);
+   await t.waitFor(()=>assert.deepEqual(deleted,[user.id,reply.id]));
+ }finally{socket.terminate()}
+});
+
+test('Dot deletion is scoped, removes individual uploads and expires pending proposals',async t=>{
+ const {post,get,turns,send}=await setup(t);
+ const remove=(messageId:string)=>post('/dots/message/delete',{messageId});
+ const other=chat(send.id,'其他会话');
+ turns.db.save(other);
+ turns.db.put(other.id,message('user','保留',send.requestId));
+ assert.equal((await remove(send.requestId)).statusCode,200);
+ assert.equal(turns.db.getMessage(other.id,send.requestId)?.text,'保留');
+ assert.equal((await remove('../')).statusCode,400);
+ const id='dots',requestId=randomUUID(),assistantId=randomUUID();
+ const sentAt=Date.now()-900000,repliedAt=sentAt+600000;
+ const payload={id,requestId,assistantId,prompt:'海边',image,attachments:[image],sentAt,repliedAt};
+ assert.equal((await post('/image-message',payload)).statusCode,200);
+ assert.deepEqual(turns.db.page(id).messages.map(row=>row.created),[sentAt,repliedAt]);
+ assert.equal((await remove(assistantId)).statusCode,200);
+ await assert.rejects(access(join(turns.dir,'uploads',id,assistantId)));
+ assert.equal((await get('/upload?chatId=dots&index=0&messageId='+requestId)).statusCode,200);
+ assert.equal((await post('/send',{id,requestId:randomUUID(),text:'记住我喜欢蓝色'})).statusCode,200);
+ const card=turns.db.page(id).messages.at(-1)!;
+ const proposal=JSON.parse(card.proposal!);
+ assert.equal((await remove(card.id)).statusCode,200);
+ assert.equal((await post('/dots/confirm',{id:proposal.id,accept:true})).statusCode,410);
+});
+
+test('Dot pushes once after completion, respects opt-out and logout',async t=>{
+ const calls:string[]=[];
+ const topic='org.example.test',token='ab'.repeat(32);
+ const {post,turns,finish,app}=await setup(t,{topic,environment:'sandbox',async send(value){calls.push(value);return 200}});
+ const payload={id:'dots',requestId:randomUUID(),text:'你好'};
+ const push={enabled:true,topic,token};
+ assert.equal((await app.inject({method:'POST',url:'/dots/push',payload:push})).statusCode,401);
+ assert.equal((await post('/dots/push',{...push,topic:'other'})).statusCode,409);
+ assert.equal((await post('/dots/push',push)).statusCode,200);
+ await post('/send',payload);
+ assert.equal(calls.length,0);
+ finish();await turns.active.get('dots')!.completion;
+ await post('/send',payload);
+ assert.deepEqual(calls,[token]);
+ assert.equal((await post('/dots/push',{enabled:false})).statusCode,200);
+ await post('/send',{...payload,text:'以后我叫你小星',requestId:randomUUID()});
+ assert.equal(turns.dots.name,'小星');
+ assert.equal(turns.dots.extractRename('你叫什么名字'),undefined);
+ assert.equal(calls.length,1);
+ await post('/dots/push',push);
+ await post('/logout',{});
+ await turns.submit({...payload,requestId:randomUUID(),text:'以后叫你小云'});
+ assert.equal(calls.length,1);
 });
 
 test('Dot rename in chat, profile, header and split model output',async t=>{

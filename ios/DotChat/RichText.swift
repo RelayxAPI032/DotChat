@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import UIKit
 
+private extension View {
+    @ViewBuilder func selectableOutsideDot(_ dot: Bool) -> some View {
+        if dot { self } else { self.textSelection(.enabled) }
+    }
+}
+
 /// Keep the most recent parsed prefix visible while the next one is prepared.
 struct RichText: View {
     let text: String
@@ -18,7 +24,7 @@ struct RichText: View {
             // A very long log can generate thousands of views. Bound the
             // inline layout and keep the full selectable text available.
             VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: String(text.prefix(1800))).lineLimit(24).textSelection(.enabled)
+                Text(verbatim: String(text.prefix(1800))).lineLimit(24).selectableOutsideDot(dotCards)
                 Button("查看全文", systemImage: "doc.text") { showingFullText = true }
                     .buttonStyle(.glass)
             }
@@ -32,7 +38,7 @@ struct RichText: View {
                 }
             }
         } else if streaming && text.utf8.count > 8192 {
-            Text(verbatim: text).textSelection(.enabled).lineSpacing(3)
+            Text(verbatim: text).selectableOutsideDot(dotCards).lineSpacing(3)
         } else {
             formatted
         }
@@ -56,7 +62,7 @@ struct RichText: View {
         }
         .font(.body)
         .lineSpacing(3)
-        .textSelection(.enabled)
+        .selectableOutsideDot(dotCards)
         .frame(maxWidth: fillWidth ? .infinity : nil, alignment: .leading)
         .task(id: text) {
             guard reply?.source != text else { return }

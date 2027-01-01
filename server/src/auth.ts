@@ -25,12 +25,17 @@ export class Auth {
     chmodSync(file, 0o600);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS pairing (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         hash TEXT NOT NULL, expires INTEGER NOT NULL, attempts INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS push_devices (
+        device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+        token TEXT NOT NULL UNIQUE, topic TEXT NOT NULL, environment TEXT NOT NULL
       );
     `);
     this.lookup = this.db.prepare('SELECT 1 FROM devices WHERE hash = ?');
@@ -80,6 +85,26 @@ export class Auth {
   list(): { id: string; created: number }[] {
     return this.db.prepare('SELECT id, created FROM devices ORDER BY created DESC').all()
       .map(row => ({ id: String(row.id), created: Number(row.created) }));
+  }
+
+  pushToken(header:string|undefined, registration?:{token:string;topic:string;environment:string}) {
+    const hash=deviceHash(header);
+    if(!hash)return false;
+    if(!registration){
+      this.db.prepare('DELETE FROM push_devices WHERE device=(SELECT id FROM devices WHERE hash=?)').run(hash);
+      return true;
+    }
+    return this.db.prepare('INSERT OR REPLACE INTO push_devices(device,token,topic,environment) SELECT id,?,?,? FROM devices WHERE hash=?')
+      .run(registration.token,registration.topic,registration.environment,hash).changes===1;
+  }
+
+  subscribers(topic:string,environment:string) {
+    return this.db.prepare('SELECT device,token FROM push_devices JOIN devices ON devices.id=push_devices.device WHERE topic=? AND environment=?')
+      .all(topic,environment).map(row=>({device:String(row.device),token:String(row.token)}));
+  }
+
+  expirePush(device:string,token:string) {
+    if(this.db.isOpen)this.db.prepare('DELETE FROM push_devices WHERE device=? AND token=?').run(device,token);
   }
 
   revoke(id: string): boolean {

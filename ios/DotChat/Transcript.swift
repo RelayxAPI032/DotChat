@@ -51,7 +51,8 @@ private struct MessageHistory: View {
         .fullScreenCover(item: $gallery, onDismiss: { systemInteraction = false }) { selection in
             ImageLightbox(store: store, selection: selection)
         }
-        .contentMargins(.top, store.current.id == "dots" ? 108 : 14, for: .scrollContent)
+        .contentMargins(.top, 14, for: .scrollContent)
+        .task { if store.current.id == "dots" { await store.refreshLegacyDotZone() } }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .contentMargins(.bottom,12,for:.scrollContent)
         .scrollDismissesKeyboard(.interactively)
@@ -96,8 +97,11 @@ private struct MessageHistory: View {
         return ForEach(rows.enumerated(), id: \.element.id) { index, message in
             let previous = index > 0 ? rows[index - 1] : nil
             let next = index + 1 < rows.count ? rows[index + 1] : nil
-            TranscriptRow(store: store, message: message, request: previous?.role == "user" ? previous : nil,
-                          followedByImage: message.role == "user" && isImageReply(next), isLast: next == nil) { selection in
+            let paired = previous?.role == "user" && (message.replyTo == nil || message.replyTo == previous?.id)
+            let pairsWithNext = next?.replyTo == nil || next?.replyTo == message.id
+            TranscriptRow(store: store, message: message, previousTime: previous?.created,
+                          request: paired ? previous : nil,
+                          followedByImage: message.role == "user" && pairsWithNext && isImageReply(next), isLast: next == nil) { selection in
                 gallery = selection
                 systemInteraction = true
             }
@@ -179,9 +183,57 @@ private struct ReplyProgress: View {
     }
 }
 
+struct DotClock {
+    let calendar: Calendar
+
+    init(zone: TimeZone) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        self.calendar = calendar
+    }
+
+    func date(_ time: Int64) -> Date { Date(timeIntervalSince1970: Double(time) / 1000) }
+
+    func startsGroup(_ time: Int64, after previous: Int64?) -> Bool {
+        guard let previous else { return true }
+        let current = date(time), prior = date(previous)
+        return current.timeIntervalSince(prior) >= 300 || !calendar.isDate(current, inSameDayAs: prior)
+    }
+
+    func label(_ date: Date, now: Date = .now, daily: Bool = false) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let time = String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+        if daily { return "每天 " + time }
+        if calendar.isDate(date, inSameDayAs: now) { return "今天 " + time }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) { return "昨天 " + time }
+        let year = parts.year == calendar.component(.year, from: now) ? "" : "\(parts.year ?? 0)年"
+        return "\(year)\(parts.month ?? 0)月\(parts.day ?? 0)日 \(time)"
+    }
+}
+
+private struct DotTimeLabel: View {
+    let time: Int64
+    let clock: DotClock
+    let role: String
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        TimelineView(.periodic(from: clock.calendar.startOfDay(for: .now), by: 60)) { context in
+            let label = clock.label(clock.date(time), now: context.date)
+            Text(verbatim: label)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(contrast == .increased ? Color.primary : Color.secondary)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel((role == "user" ? "发送时间，" : "回复时间，") + label)
+        }
+    }
+}
+
 private struct TranscriptRow: View {
     let store: Store
     let message: Message
+    let previousTime: Int64?
     let request: Message?
     let followedByImage: Bool
     let isLast: Bool
@@ -192,6 +244,9 @@ private struct TranscriptRow: View {
     @State private var replaceDraft = false
     @State private var pendingText = ""
     @State private var sendImmediately = false
+    @State private var confirmingDelete = false
+    @State private var showingReminder = false
+    @State private var selecting = false
 
     private var dot: Bool { store.current.id == "dots" }
     private var streaming: Bool { isLast && store.presentingReply && store.deliveryFailure == nil }
@@ -199,13 +254,38 @@ private struct TranscriptRow: View {
         store.flow.activeID == message.id ? store.flow.visible : message.text
     }
 
+    private var clock: DotClock { DotClock(zone: store.dotTimeZone) }
+    private var reminderText: String {
+        message.role == "user" ? Store.displayPrompt(message.text) : message.text
+    }
+
     var body: some View {
-        Group {
-            if message.role == "user" {
-                outgoing
-            } else {
-                reply
+        VStack(alignment: .leading, spacing: 9) {
+            if dot, (message.role == "user" || !message.text.isEmpty || !message.files.isEmpty || message.proposal != nil),
+               clock.startsGroup(message.created, after: previousTime) {
+                DotTimeLabel(time: message.created, clock: clock, role: message.role)
+                    .padding(.top, previousTime == nil ? 0 : 6)
             }
+            if message.role == "user" { outgoing } else { reply }
+        }
+        .sheet(isPresented: $showingReminder) {
+            DotReminders(zone: store.dotTimeZone, initialText: reminderText)
+        }
+        .sheet(isPresented: $selecting) {
+            NavigationStack {
+                SelectableReply(text: reminderText)
+                    .padding(.horizontal, 14)
+                    .navigationTitle("选择文本")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("完成") { selecting = false } }
+            }
+        }
+        .confirmationDialog(message.role == "user" ? "删除这条发送的消息？" : "删除这整条回复？",
+                            isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("删除消息", role: .destructive) { store.deleteDotMessage(message.id) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会从所有配对设备的 Dot 对话中删除这条消息和随附上传文件。不会清除记忆、模型上下文或已设置的任务与提醒。")
         }
         .alert("替换当前草稿？", isPresented: $replaceDraft) {
             Button("取消", role: .cancel) {}
@@ -214,6 +294,21 @@ private struct TranscriptRow: View {
             }
         } message: {
             Text("这会清除输入框中的文字和附件。")
+        }
+    }
+
+    @ViewBuilder private var dotActions: some View {
+        if dot {
+            Divider()
+            let time = clock.label(clock.date(message.created))
+            Text((message.role == "user" ? "发送于 " : "回复于 ") + time)
+            if !reminderText.isEmpty {
+                Button("选择文本", systemImage: "text.cursor") { selecting = true }
+                Button("设置 iPhone 提醒", systemImage: "bell") { showingReminder = true }
+                Button("用短信发送", systemImage: "message") { store.composeSMS(number: "", body: reminderText) }
+            }
+            Button("删除消息", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                .disabled(!store.canDeleteDotMessage(message.id))
         }
     }
 
@@ -242,6 +337,7 @@ private struct TranscriptRow: View {
         PhotoThumbnail(store: store, source: source, size: size) {
             onOpenPhoto(PhotoSelection(photos: photos, id: source.id))
         }
+        .contextMenu { dotActions }
     }
 
     private func outgoingText(_ indices: [Int]) -> some View {
@@ -289,6 +385,7 @@ private struct TranscriptRow: View {
                 }
                 .disabled(store.presentingReply)
             }
+            dotActions
         }
         .padding(.leading, typeSize.isAccessibilitySize ? 0 : 44)
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -312,6 +409,7 @@ private struct TranscriptRow: View {
                 GeneratedImageCard(store: store, source: photo) {
                     onOpenPhoto(PhotoSelection(photos: photos, id: photo.id))
                 }
+                .contextMenu { dotActions }
             }
         } else {
             textReply
@@ -337,6 +435,7 @@ private struct TranscriptRow: View {
                                 Button("重试",systemImage:"arrow.clockwise") { prepare(request,send:true) }
                                     .disabled(!store.readyForInput)
                             }
+                            dotActions
                         }
                 } else {
                     RichText(text:visibleText,streaming:streaming)
@@ -347,7 +446,7 @@ private struct TranscriptRow: View {
             if !message.diff.isEmpty { DiffButton(diff:message.diff) }
             ForEach(message.approvals) { approval in ApprovalRequest(store:store,approval:approval) }
             if let proposal = message.proposal, !proposal.isEmpty {
-                DotsProposal(api:store.api,json:proposal)
+                DotsProposal(api: store.api, json: proposal) { dotActions }
             }
             if !dot && !streaming && !message.text.isEmpty {
                 ResponseActions(store:store,message:message,request:request) { source,send in

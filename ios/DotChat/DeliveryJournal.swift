@@ -4,6 +4,7 @@ import CryptoKit
 struct Outgoing: Codable, Sendable {
     let id, requestId, text, model, effort, mode, projectId: String
     let attachments: [Attachment]
+    var sentAt: Int64?
 }
 
 struct PendingSend: Codable, Sendable {
@@ -45,7 +46,8 @@ private extension DeliveryState {
             let body = item.body
             let files = try body.attachments.compactMap(transform)
             let copy = Outgoing(id: body.id, requestId: body.requestId, text: body.text, model: body.model,
-                                effort: body.effort, mode: body.mode, projectId: body.projectId, attachments: files)
+                                effort: body.effort, mode: body.mode, projectId: body.projectId, attachments: files,
+                                sentAt: body.sentAt)
             // A missing attachment must never turn a queued request into an automatic partial send.
             let incomplete = files.count != body.attachments.count
             result.pending[id] = PendingSend(
