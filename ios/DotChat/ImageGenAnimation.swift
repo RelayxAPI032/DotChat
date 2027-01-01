@@ -25,7 +25,7 @@ struct ImageGenProgressCard: View {
     var body: some View {
         let aspect = ratio
         let paused = complete || scenePhase != .active
-        TimelineView(.animation(minimumInterval: reduced ? 1 : 1.0 / 60, paused: paused)) { context in
+        TimelineView(.animation(minimumInterval: reduced ? 1 : 1.0 / 30, paused: paused)) { context in
             let elapsed = max(0, context.date.timeIntervalSince(started))
             let progress = percentage(elapsed)
             let caption = stage(progress)
@@ -135,7 +135,7 @@ private struct GenerationDots: View {
     var body: some View {
         let dark = scheme == .dark
         let boosted = contrast == .increased
-        return Canvas(opaque: false) { [time, bloom, maturity, reveal] context, size in
+        return Canvas(opaque: false, rendersAsynchronously: true) { [time, bloom, maturity, reveal] context, size in
             guard size.width > 0, size.height > 0, bloom > 0 else { return }
             if let reveal {
                 let mask = Self.maskPath(size: size, progress: reveal)
@@ -323,7 +323,7 @@ struct GeneratedImageCard: View {
 
     private func completed(_ preview: ImageCardPreview) -> some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        let originalSize = preview.original.size
+        let originalSize = preview.display.size
         let ratio = originalSize.width / max(1, originalSize.height)
         let display = Image(uiImage: preview.display)
         return Button(action: open) {
@@ -349,7 +349,7 @@ struct GeneratedImageCard: View {
         .buttonStyle(.plain)
         .accessibilityLabel("查看生成图像")
         .overlay(alignment: .bottomTrailing) {
-            actions(Image(uiImage: preview.original))
+            actions(display)
                 .padding(12)
                 .scaleEffect(reduced || revealed ? 1 : 0.92, anchor: .bottomTrailing)
                 .opacity(revealed ? 1 : 0)
@@ -394,7 +394,7 @@ struct GeneratedImageCard: View {
                 } else {
                     EditImageButton(store: store, source: source) {}
                 }
-                ShareLink(item: photo, preview: SharePreview("生成图像", image: photo)) {
+                ShareLink(item: SharedImage(store: store, source: source), preview: SharePreview("生成图像", image: photo)) {
                     Label("分享", systemImage: "square.and.arrow.up").labelStyle(.iconOnly)
                 }
                 .buttonBorderShape(.circle)

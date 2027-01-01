@@ -41,29 +41,33 @@ struct TranscriptCopy: View {
 
 @MainActor @Observable final class ReadAloud {
     private(set) var speakingID: String?
-    @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
+    // Transcript can be reconstructed many times as the keyboard moves.
+    // Never initialize a speech engine until the user actually starts speech.
+    @ObservationIgnored private var synthesizer: AVSpeechSynthesizer?
     @ObservationIgnored private var monitor: Task<Void,Never>?
 
     func toggle(_ message: Message) {
         let same = speakingID == message.id
         stop()
         guard !same else { return }
+        let engine = synthesizer ?? AVSpeechSynthesizer()
+        synthesizer = engine
         let utterance = AVSpeechUtterance(string:message.text)
         let chinese = message.text.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) }
         utterance.voice = AVSpeechSynthesisVoice(language:chinese ? "zh-CN" : "en-US")
         speakingID = message.id
-        synthesizer.speak(utterance)
+        engine.speak(utterance)
         monitor = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
                 guard let self else { return }
-                if !self.synthesizer.isSpeaking { self.speakingID = nil; return }
+                if self.synthesizer?.isSpeaking != true { self.speakingID = nil; return }
             }
         }
     }
     func stop() {
         monitor?.cancel()
-        synthesizer.stopSpeaking(at:.immediate)
+        synthesizer?.stopSpeaking(at:.immediate)
         speakingID = nil
     }
 }
@@ -158,7 +162,7 @@ struct ResponseActions: View {
     }
 }
 
-private struct SelectableReply: UIViewRepresentable {
+struct SelectableReply: UIViewRepresentable {
     let text:String
     func makeUIView(context:Context) -> UITextView {
         let view = UITextView()
@@ -169,5 +173,7 @@ private struct SelectableReply: UIViewRepresentable {
         view.text = text
         return view
     }
-    func updateUIView(_ view:UITextView,context:Context) {}
+    func updateUIView(_ view:UITextView,context:Context) {
+        if view.text != text { view.text = text }
+    }
 }

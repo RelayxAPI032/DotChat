@@ -1,9 +1,14 @@
 #if DEBUG && targetEnvironment(simulator)
 import Foundation
+import UIKit
+import ImageIO
 
 @MainActor enum SimulatorChecks {
-    static func run() async {
-        var stage = "设备配对"
+    static func run(show: (Store) -> Void) async {
+        let checkpoint = URL.documentsDirectory.appendingPathComponent("smoke-stage.txt")
+        var stage = "设备配对" {
+            didSet { try? stage.write(to: checkpoint, atomically: true, encoding: .utf8) }
+        }
         var result = ""
         let marker = URL.documentsDirectory.appendingPathComponent("smoke.txt")
         defer { try? result.write(to:marker, atomically:true, encoding:.utf8) }
@@ -17,6 +22,7 @@ import Foundation
             stage = "钥匙串"
             guard API.load()?.token == api.token else { throw APIError("配对凭证未保存") }
             let test = Store(api:api)
+            show(test)
             defer { test.disconnect(); test.clearCache() }
             stage = "WebSocket 连接"
             test.start()
@@ -101,6 +107,73 @@ import Foundation
                 throw APIError("会话缓存或草稿不匹配")
             }
             try await wait { test.readyForInput }
+            stage = "聊天中文组词与多行输入"
+            test.newChat()
+            let chat = test.current
+            try await exerciseEditor(test, prefix: "聊天")
+            let saved = test.draft
+            stage = "Dot 中文组词与多行输入"
+            test.select(dots)
+            try await wait { test.readyForInput }
+            try await exerciseEditor(test, prefix: "Dot")
+            stage = "切换会话与生图指令"
+            test.select(chat)
+            guard test.draft == saved else { throw APIError("切换 Dot 丢失输入内容") }
+            test.draft = ""
+            try await Task.sleep(for: .milliseconds(200))
+            guard let editor = editor(), editor.isFirstResponder, editor.text.isEmpty, editor.bounds.height <= 50 else {
+                throw APIError("切换后输入框未恢复单行状态")
+            }
+            editor.insertText("/生图 ")
+            try await wait { test.imageMode && editor.text.isEmpty }
+            stage = "带参考图的中文组词与多行输入"
+            guard let sample = UIImage(named: "DotMascot")?.pngData() else { throw APIError("缺少参考图") }
+            test.attachments = [try await ImageGenService.reference(sample)]
+            try await exerciseEditor(test, prefix: "编辑")
+            guard test.draftAttachments.count == 1, test.imageMode else { throw APIError("参考图丢失") }
+            stage = "大图下载失败后只重试下载"
+            guard let imagePort = Int(env["DOTCHAT_IMAGE_PORT"] ?? "") else { throw APIError("未收到图像服务端口") }
+            var config = ImageGenConfig()
+            config.baseURL = "https://127.0.0.1:\(imagePort)"
+            config.apiKey = UUID().uuidString
+            test.imageConfig = config
+            test.attachments = []
+            test.draft = "下载大图"
+            test.generateImage()
+            guard let reply = test.messages.last?.id else { throw APIError("没有图片消息") }
+            try await wait { test.downloadError(for: reply) != nil || test.error != nil }
+            guard test.error == nil, test.messages.last?.id == reply, test.draft.isEmpty, !test.generatingImage else {
+                throw APIError("下载失败丢失原会话")
+            }
+            test.resumeDownload(reply, restorePrompt: false)
+            stage = "重试下载 36 MiB PNG 时持续输入"
+            try await exerciseEditor(test, prefix: "下载时")
+            try await wait { !test.generatingImage }
+            guard let message = test.messages.last, message.id == reply,
+                  let source = PhotoSource.sent(message, chat: test.current.id).first else {
+                throw APIError("未恢复图片消息")
+            }
+            let original = try await test.imageCache.original(source, api: api)
+            guard original.count > 36 * 1024 * 1024, test.draft.hasPrefix("下载时") else {
+                throw APIError("大图或新草稿未保留")
+            }
+            stage = "大图副本同步与原图编辑"
+            try await wait { test.chats.contains(where: { $0.id == chat.id }) || test.error != nil }
+            let copy = try await api.raw("/upload", query: ["chatId":chat.id, "messageId":reply, "index":"0"])
+            guard !copy.isEmpty, copy.count <= ImageGenService.maxBytes, copy.starts(with: [0xff, 0xd8]),
+                  test.error == nil else { throw APIError("同步副本异常") }
+            try await test.editImage(source)
+            guard test.imageMode, test.draftAttachments.count == 1 else { throw APIError("大图无法编辑") }
+            stage = "编辑返回内嵌 data URL 大图"
+            let edit = try await ImageGenService.generate(config: config, prompt: "编辑", size: nil, attachments: test.attachments)
+            stage = "生成返回内嵌 Base64 大图"
+            let embedded = try await ImageGenService.generate(config: config, prompt: "内嵌大图", size: nil, attachments: [])
+            guard edit.bytes.count == original.count, embedded.bytes.count == original.count,
+                  edit.preview.display.size.width == 1440, embedded.preview.display.size.height == 1080,
+                  let src = CGImageSourceCreateWithData(original as CFData, nil),
+                  let info = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  info[kCGImagePropertyPixelWidth] as? Int == 4096, info[kCGImagePropertyPixelHeight] as? Int == 3072
+            else { throw APIError("原图尺寸或缩略图异常") }
             stage = "解除配对"
             test.disconnect()
             let _: Ack = try await api.post("/logout",[String:String]())
@@ -109,12 +182,68 @@ import Foundation
             result = "FAIL \(stage) \(error.localizedDescription)"
         }
     }
-    private static func wait(_ condition: () -> Bool) async throws {
+
+    private static func editor() -> UITextView? {
+        func find(_ view: UIView) -> UITextView? {
+            if let field = view as? UITextView, field.accessibilityIdentifier == "composer.input" { return field }
+            for child in view.subviews {
+                if let result = find(child) { return result }
+            }
+            return nil
+        }
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            for window in scene.windows {
+                if let field = find(window) { return field }
+            }
+        }
+        return nil
+    }
+
+    private static func exerciseEditor(_ store: Store, prefix: String) async throws {
+        store.draft = prefix
+        store.requestedInput += 1
+        try await wait("\(prefix)输入框未获得焦点或未更新草稿") {
+            editor()?.text == prefix && editor()?.isFirstResponder == true
+        }
+        guard let field = editor() else { throw APIError("找不到输入框") }
+        let revision = store.draftRevision
+        field.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0))
+        store.deepThinking.toggle()
+        try await Task.sleep(for: .milliseconds(100))
+        guard field.markedTextRange != nil, store.composing, store.draft == prefix else {
+            throw APIError("拼音被页面刷新打断")
+        }
+        field.insertText("拼")
+        try await wait("\(prefix)未提交候选词") { store.draft == prefix + "拼" && !store.composing }
+        var expected = prefix + "拼"
+        var last = ContinuousClock.now
+        for index in 0..<96 {
+            let part = index.isMultiple(of: 12) ? "\n" : "中文👨‍👩‍👦"
+            field.insertText(part)
+            expected += part
+            if index.isMultiple(of: 4) {
+                try await Task.sleep(for: .milliseconds(16))
+                guard last.duration(to: .now) < .seconds(2) else { throw APIError("\(prefix)连续输入期间主线程长时间未响应") }
+                last = .now
+            }
+        }
+        let pasted = String(repeating: "连续输入测试", count: 1000)
+        field.insertText(pasted)
+        field.deleteBackward()
+        expected += String(pasted.dropLast())
+        try await Task.sleep(for: .milliseconds(150))
+        guard store.draft == expected, field.text == expected, field.isFirstResponder,
+              store.draftRevision == revision, field.bounds.height > 44, field.bounds.height < 260 else {
+            throw APIError("\(prefix)输入、光标或多行布局异常，输入框高度 \(field.bounds.height)")
+        }
+        store.deepThinking.toggle()
+    }
+    private static func wait(_ reason: String = "等待超时", _ condition: () -> Bool) async throws {
         for _ in 0..<150 {
             if condition() { return }
             try await Task.sleep(for:.milliseconds(80))
         }
-        throw APIError("等待超时")
+        throw APIError(reason)
     }
 }
 #endif

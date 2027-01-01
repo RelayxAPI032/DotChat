@@ -137,11 +137,11 @@ struct DraftStatus: Equatable, Sendable {
     }
     private var imageTurns: [String: [ImageTurn]] = [:]
     @ObservationIgnored private var imageTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var downloadReferences: [String: [Attachment]] = [:]
     @ObservationIgnored private var imageUploads: [String: (chatID: String, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var imageDrafts = Set<String>()
     var activeImage: ImageTurn? {
-        guard let last = imageTurns[current.id]?.last, last.generating else { return nil }
-        return last
+        imageTurns[current.id]?.last(where: \.generating)
     }
     var generatingImage: Bool { activeImage != nil }
     var localImageChats: [Chat] {
@@ -208,12 +208,26 @@ struct DraftStatus: Equatable, Sendable {
         }
     }
     private(set) var draftStatus = DraftStatus("")
-    var draft = "" {
-        didSet {
-            let status = DraftStatus(draft)
-            if status != draftStatus { draftStatus = status }
-            saveSoon()
+    // The native editor owns the live text, selection and marked range. Only
+    // replacements from outside the editor should ask it to set its text.
+    @ObservationIgnored private var draftText = ""
+    private(set) var draftRevision = 0
+    var composing = false
+    var draft: String {
+        get { draftText }
+        set {
+            draftRevision &+= 1
+            composing = false
+            acceptKeyboardText(newValue)
         }
+    }
+
+    func acceptKeyboardText(_ text: String) {
+        guard draftText != text else { return }
+        draftText = text
+        let status = DraftStatus(text)
+        if status != draftStatus { draftStatus = status }
+        saveSoon()
     }
     private var delivery = DeliveryState()
     private let journal: DeliveryJournal
@@ -397,7 +411,7 @@ struct DraftStatus: Equatable, Sendable {
                         }
                     }
                 }
-                if delivery.drafts[current.id] != nil, draft.isEmpty, draftAttachments.isEmpty {
+                if delivery.drafts[current.id] != nil, draft.isEmpty, draftAttachments.isEmpty, !composing {
                     takeDraft(for:current)
                 }
                 restored = true
@@ -567,7 +581,7 @@ struct DraftStatus: Equatable, Sendable {
             }
         }
     }
-    nonisolated private static func receive(_ ws: URLSessionWebSocketTask) async throws -> Frame {
+    @concurrent private static func receive(_ ws: URLSessionWebSocketTask) async throws -> Frame {
         let data: Data
         switch try await ws.receive() {
         case .data(let bytes): data = bytes
@@ -611,6 +625,7 @@ struct DraftStatus: Equatable, Sendable {
         for task in imageTasks.values { task.cancel() }
         for upload in imageUploads.values { upload.task.cancel() }
         imageTasks.removeAll()
+        downloadReferences.removeAll()
         imageUploads.removeAll()
         imageTurns.removeAll()
         imageCache.clear()
@@ -811,6 +826,7 @@ struct DraftStatus: Equatable, Sendable {
         older = nil
         var draftsChanged = false
         if current.id != c.id {
+            composing = false
             let outgoing = composition()
             chatPlugins[current.id] = deepThinking || webSearchMode ? (deepThinking, webSearchMode) : nil
             let plugins = chatPlugins.removeValue(forKey: c.id)
@@ -987,7 +1003,7 @@ struct DraftStatus: Equatable, Sendable {
     }
 
     func generateImage() {
-        guard !discarded, !presentingReply, delivery.pending[current.id] == nil else { return }
+        guard !discarded, !composing, !presentingReply, delivery.pending[current.id] == nil else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { requestedInput += 1; return }
         let config = imageConfig
@@ -1019,9 +1035,51 @@ struct DraftStatus: Equatable, Sendable {
                 let image = try await ImageGenService.generate(config: config, prompt: prompt, size: size, attachments: files)
                 try Task.checkCancellation()
                 self?.completeImage(turn, image: image, files: files)
+            } catch let failure as ImageDownloadFailure where !Task.isCancelled {
+                self?.pauseDownload(turn, files: files, failure: failure)
             } catch {
                 let reason = Task.isCancelled ? nil : (error as? APIError)?.message ?? "图像生成失败，请稍后重试。"
                 self?.abandonImage(turn, files: files, reason: reason)
+            }
+        }
+    }
+
+    private func pauseDownload(_ turn: ImageTurn, files: [Attachment], failure: ImageDownloadFailure) {
+        let id = turn.chat.id
+        guard !discarded, let index = imageTurns[id]?.firstIndex(where: { $0.assistant.id == turn.assistant.id }) else { return }
+        imageTasks[id] = nil
+        downloadReferences[turn.assistant.id] = files
+        imageTurns[id]?[index].downloadFailure = failure
+    }
+
+    func downloadError(for messageID: String) -> String? {
+        imageTurns[current.id]?.first { $0.assistant.id == messageID }?.downloadFailure?.error.message
+    }
+
+    func resumeDownload(_ messageID: String, restorePrompt: Bool) {
+        let id = current.id
+        guard !discarded, let index = imageTurns[id]?.firstIndex(where: { $0.assistant.id == messageID }),
+              let turn = imageTurns[id]?[index], let failure = turn.downloadFailure,
+              let files = downloadReferences[messageID] else { return }
+        if restorePrompt {
+            abandonImage(turn, files: files, reason: nil)
+            return
+        }
+        guard !presentingReply, delivery.pending[id] == nil else { return }
+        // A later turn may have completed in the meantime. Only retry the
+        // download, never resubmit the billable generation request.
+        imageTurns[id]?[index].downloadFailure = nil
+        imageTasks[id] = Task { [weak self] in
+            do {
+                let image = try await ImageGenService.retryDownload(failure)
+                try Task.checkCancellation()
+                self?.completeImage(turn, image: image, files: files)
+            } catch {
+                if Task.isCancelled { self?.abandonImage(turn, files: files, reason: nil) }
+                else {
+                    let reason = (error as? APIError) ?? APIError("图片下载失败，请稍后重试。")
+                    self?.pauseDownload(turn, files: files, failure: ImageDownloadFailure(url: failure.url, error: reason))
+                }
             }
         }
     }
@@ -1035,7 +1093,9 @@ struct DraftStatus: Equatable, Sendable {
         let replyID = turn.assistant.id
         guard !discarded, let index = imageTurns[id]?.firstIndex(where: { $0.assistant.id == replyID }) else { return }
         imageTasks[id] = nil
-        let name = "生成图像-\(replyID.prefix(8)).\(image.ext)"
+        downloadReferences[replyID] = nil
+        let ext = image.bytes.count <= ImageGenService.maxBytes ? (image.ext ?? "jpg") : "jpg"
+        let name = "生成图像-\(replyID.prefix(8)).\(ext)"
         let media = MessageMedia(index: 0, name: name, kind: "image")
         let source = PhotoSource(chat: id, message: replyID, media: media)
         imageCache.seed(image, for: source)
@@ -1050,7 +1110,6 @@ struct DraftStatus: Equatable, Sendable {
             recentPages[id]?.messages[row] = reply
         }
         guard !api.token.isEmpty else { return }
-        let bytes = image.bytes
         // Serialize image commits within this chat without delaying local display.
         let priorUploads = uploads(in: id)
         let upload = Task { [weak self, api] in
@@ -1059,30 +1118,41 @@ struct DraftStatus: Equatable, Sendable {
                 await earlier.value
                 guard !Task.isCancelled else { return }
             }
-            let encoded = await ImageGenService.encodeImage(bytes)
+            guard let encoded = try? await ImageGenService.encodeImage(image) else {
+                if !Task.isCancelled { self?.reportSyncFailure(id) }
+                return
+            }
             guard !Task.isCancelled else { return }
             let payload = ImageMessageRequest(id: id, requestId: turn.user.id, assistantId: replyID,
                 prompt: turn.user.text, model: turn.assistant.model ?? "gpt-image-1", projectId: turn.chat.projectId,
                 attachments: files, image: Attachment(name: name, data: encoded))
             // A failed best-effort upload never changes the locally rendered turn.
             let ack: Ack? = try? await api.post("/image-message", payload)
-            guard ack?.ok == true, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
+            guard ack?.ok == true else { self?.reportSyncFailure(id); return }
             self?.synchronize()
         }
         imageUploads[replyID] = (id, upload)
     }
 
+    private func reportSyncFailure(_ id: String) {
+        if !discarded && current.id == id {
+            error = "图片已在本机生成，但未同步到服务器。请打开图片并保存到相册。"
+        }
+    }
+
     private func abandonImage(_ turn: ImageTurn, files: [Attachment], reason: String?) {
         let id = turn.chat.id
-        guard !discarded, imageTurns[id]?.last?.assistant.id == turn.assistant.id else { return }
-        imageTasks[id] = nil
+        guard !discarded, let index = imageTurns[id]?.firstIndex(where: { $0.assistant.id == turn.assistant.id }) else { return }
+        if imageTurns[id]?[index].generating == true { imageTasks[id] = nil }
+        downloadReferences[turn.assistant.id] = nil
         for source in PhotoSource.sent(turn.user, chat: id) { imageCache.releaseLocal(source) }
-        imageTurns[id]?.removeLast()
+        imageTurns[id]?.remove(at: index)
         if imageTurns[id]?.isEmpty == true { imageTurns[id] = nil }
         let ids = [turn.user.id, turn.assistant.id]
         recentPages[id]?.messages.removeAll { ids.contains($0.id) }
         if current.id == id { messages.removeAll { ids.contains($0.id) } }
-        if current.id == id && draft.isEmpty && draftAttachments.isEmpty {
+        if current.id == id && !composing && draft.isEmpty && draftAttachments.isEmpty {
             draft = turn.user.text
             attachments = files
             imageMode = true
@@ -1117,7 +1187,7 @@ struct DraftStatus: Equatable, Sendable {
 
     func send() {
         if imageMode { generateImage(); return }
-        guard readyForInput, !discarded, !draftAttachments.isEmpty || draftStatus.hasText else { return }
+        guard readyForInput, !discarded, !composing, !draftAttachments.isEmpty || draftStatus.hasText else { return }
         if revoked { error = connectionIssue; return }
         flow.finish()
         if let selected = activeModel, !selected.efforts.isEmpty, !current.effort.isEmpty,
@@ -1218,7 +1288,7 @@ struct DraftStatus: Equatable, Sendable {
         storeSeparately(Composition(chat:item.chat, text:item.body.text, attachments:item.body.attachments))
     }
     private func restoreInput(_ item:PendingSend) {
-        if draft.isEmpty && draftAttachments.isEmpty && item.body.projectId == current.projectId {
+        if !composing && draft.isEmpty && draftAttachments.isEmpty && item.body.projectId == current.projectId {
             if item.body.text.hasPrefix(Self.searchInstruction) { webSearchMode = true }
             draft = Self.displayPrompt(item.body.text)
             attachments = item.body.attachments
@@ -1273,7 +1343,7 @@ struct DraftStatus: Equatable, Sendable {
 
     var steering = false
     func steer() {
-        guard !steering, !revoked, current.status == "running", let message = messages.last,
+        guard !steering, !revoked, !composing, current.status == "running", let message = messages.last,
               message.role == "assistant", !draft.isEmpty, draftAttachments.isEmpty else { return }
         let id = current.id, text = draft, prompt = chatPrompt
         steering = true
@@ -1281,7 +1351,7 @@ struct DraftStatus: Equatable, Sendable {
             defer { steering = false }
             do {
                 let _: Ack = try await api.post("/steer",["id":id,"messageId":message.id,"text":prompt])
-                if current.id == id && draft == text { draft = "" }
+                if current.id == id && !composing && draft == text { draft = "" }
             } catch { self.error = error.localizedDescription }
         }
     }

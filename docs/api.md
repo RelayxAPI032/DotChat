@@ -40,6 +40,14 @@ server consumes a final [[DOT_NAME:…]] line internally. Scheduled runs cannot 
 
 ## Message images
 
+The iPhone contacts the configured image provider directly. It accepts an HTTPS image
+URL, a Base64 string or an image data URL, with a 256 MiB limit per decoded file, a
+512 MiB limit for the JSON response, and a 100 megapixel / 32768 px edge limit.
+Download retries only repeat the unauthenticated GET. Provider keys and signed URLs
+are never sent to the paired server. Large originals are transient on the device.
+For results over 12 MiB, the client creates a separate JPEG (at most 4096 px on its
+longest edge) before synchronization. Existing server attachment limits still apply.
+
 Authenticated `POST /image-message` saves a client-generated image without invoking Codex
 or changing the chat's Codex thread. The request accepts only these fields.
 

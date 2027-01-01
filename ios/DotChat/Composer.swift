@@ -12,7 +12,7 @@ struct Composer: View {
     let showProjects: () -> Void
     let showSettings: () -> Void
     var requestPairing: (() -> Void)? = nil
-    var focus: FocusState<Bool>.Binding
+    var focus: Binding<Bool>
     @Binding var systemInteraction: Bool
 
     @Environment(\.openURL) private var openURL
@@ -47,7 +47,7 @@ struct Composer: View {
 
     private var available: Int { AttachmentImport.maxCount - store.draftAttachments.count }
     private var canSend: Bool {
-        pending == nil && (store.readyForInput || (store.api.token.isEmpty && (store.imageMode || requestPairing != nil)))
+        !store.composing && pending == nil && (store.readyForInput || (store.api.token.isEmpty && (store.imageMode || requestPairing != nil)))
             && (!store.draftAttachments.isEmpty || store.draftStatus.hasText)
     }
 
@@ -220,7 +220,7 @@ struct Composer: View {
                 Button("追加指令", systemImage: "arrow.turn.down.right") { store.steer() }
                     .labelStyle(.iconOnly).buttonStyle(.plain)
                     .frame(minWidth: 44, minHeight: 44)
-                    .disabled(store.steering || pending != nil)
+                    .disabled(store.steering || pending != nil || store.composing)
             }
             HStack(spacing: 0) {
                 if showingVoice { voiceControls }
@@ -435,7 +435,7 @@ struct Composer: View {
             } label: {
                 Image(systemName: "mic").font(.title2.weight(.medium)).foregroundStyle(.primary)
                     .frame(width: 44, height: 44).contentShape(Circle())
-            }.buttonStyle(PressFeedback()).accessibilityLabel("开始听写")
+            }.buttonStyle(PressFeedback()).disabled(store.composing).accessibilityLabel("开始听写")
         case .recording:
             Button { dictation.finish(store) } label: {
                 Image(systemName: "stop.fill").foregroundStyle(.white)
@@ -449,6 +449,7 @@ struct Composer: View {
     }
 
     private func submit() {
+        guard !store.composing else { return }
         menu = nil
         store.useImageCommand()
         if store.imageMode {
@@ -521,58 +522,47 @@ private extension Store {
     }
 }
 
-// Keep the live text observation here. The surrounding glass, menus and
-// thumbnails have no dependency on individual keystrokes or dictation ticks.
 private struct ComposerTextField: View {
     let store: Store
     let active: Bool
     let dictating: Bool
-    var focus: FocusState<Bool>.Binding
+    var focus: Binding<Bool>
     @Binding var menu: ComposerMenu?
     @Environment(\.verticalSizeClass) private var verticalSize
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.accessibilityReduceMotion) private var reduced
 
     private var placeholder: String {
         if store.imageMode { return "描述你想生成的画面…" }
         return store.current.id == "dots" ? "给 \(store.dotName) 发消息" : "询问 Codex"
     }
 
-    private var input: Binding<String> {
-        Binding(get: { store.draft }, set: { value in
-            guard value != store.draft else { return }
+    var body: some View {
+        let centered = !store.imageMode && store.current.id == "dots" && !focus.wrappedValue
+        let short = verticalSize == .compact || typeSize.isAccessibilitySize
+        ComposerInput(store: store, chat: store.current.id, revision: store.draftRevision,
+                      enabled: active && !dictating, focus: focus, maxLines: short ? 2 : 6,
+                      label: placeholder) { value in
             if active, store.draft.isEmpty, isPluginTrigger(value) { menu = .plugins }
             else if menu != nil { menu = nil }
-            store.draft = value
-        })
-    }
-
-    var body: some View {
-        let centered = !store.imageMode && store.current.id == "dots" && store.draft.isEmpty && !focus.wrappedValue
-        let short = verticalSize == .compact || typeSize.isAccessibilitySize
-        TextField(placeholder, text: input, axis: .vertical)
-            .focused(focus)
-            .multilineTextAlignment(centered ? .center : .leading)
-            .textFieldStyle(.plain)
-            .font(.body)
-            .lineLimit(1...(short ? 2 : 6))
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.leading, 1)
-            .disabled(dictating)
-            .animation(reduced || !dictating ? nil : .snappy(duration: 0.18), value: store.draft)
-            .onChange(of: store.draft) { _, value in
-                if menu != nil, !isPluginTrigger(value) { menu = nil }
-                if value.hasPrefix("/生图"), value.dropFirst(3).first?.isWhitespace == true {
-                    store.useImageCommand()
-                }
+            store.acceptKeyboardText(value)
+            if value.hasPrefix("/生图"), value.dropFirst(3).first?.isWhitespace == true {
+                store.useImageCommand()
             }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .overlay(alignment: centered ? .center : .leading) {
+            if store.draftStatus.isEmpty && !store.composing {
+                Text(placeholder).font(.body).foregroundStyle(.tertiary)
+                    .lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .padding(.leading, 1)
     }
 }
 
 private struct DraftAttachmentStrip: View {
     let store: Store
-    var focus: FocusState<Bool>.Binding
+    var focus: Binding<Bool>
     @Binding var pending: AttachmentImport?
     @Binding var gallery: PhotoSelection?
 
@@ -759,7 +749,7 @@ private struct AttachmentImport: Sendable {
             switch item {
             case .file(let url):
                 if forEdit, MessageMedia.isImage(url.lastPathComponent) {
-                    let data = try Self.file(url, limit: Self.maxBytes)
+                    let data = try Self.file(url, limit: ImageGenService.downloadLimit)
                     name = url.deletingPathExtension().lastPathComponent + ".jpg"
                     bytes = try await ImageGenService.referenceJPEG(data)
                 } else {

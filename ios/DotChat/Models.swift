@@ -85,7 +85,8 @@ struct ImageTurn: Sendable {
     var assistant: Message
     let size: String
     let started: Date
-    var generating: Bool { assistant.files.isEmpty }
+    var downloadFailure: ImageDownloadFailure?
+    var generating: Bool { assistant.files.isEmpty && downloadFailure == nil }
 }
 struct RemoteThread: Codable, Identifiable, Sendable { var id: String; var title: String; var projectId: String }
 struct Snapshot: Codable, Sendable { var projects: [Project]; var chats: [Chat] }

@@ -127,7 +127,8 @@ struct PairingView: View {
                         .textContentType(.oneTimeCode)
                         .focused($focused, equals: .code)
                         .onChange(of: code) { _, value in
-                            code = value.filter { $0.isASCII && $0.isNumber }
+                            let digits = value.filter { $0.isASCII && $0.isNumber }
+                            if digits != value { code = digits }
                         }
                 }
             }

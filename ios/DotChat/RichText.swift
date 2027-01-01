@@ -10,9 +10,35 @@ struct RichText: View {
     var dotCards = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var reply: ParsedReply?
+    @State private var showingFullText = false
     @ScaledMetric(relativeTo: .body) private var indent: CGFloat = 14
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if text.utf8.count > 65536 {
+            // A very long log can generate thousands of views. Bound the
+            // inline layout and keep the full selectable text available.
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: String(text.prefix(1800))).lineLimit(24).textSelection(.enabled)
+                Button("查看全文", systemImage: "doc.text") { showingFullText = true }
+                    .buttonStyle(.glass)
+            }
+            .sheet(isPresented: $showingFullText) {
+                NavigationStack {
+                    SelectableReply(text: text)
+                        .padding(.horizontal, 14)
+                        .navigationTitle("完整回复")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("完成") { showingFullText = false } }
+                }
+            }
+        } else if streaming && text.utf8.count > 8192 {
+            Text(verbatim: text).textSelection(.enabled).lineSpacing(3)
+        } else {
+            formatted
+        }
+    }
+
+    private var formatted: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let reply, text.hasPrefix(reply.source) {
                 if dotCards {
@@ -334,6 +360,7 @@ private enum ReplyMarkdown {
 
     static func parse(_ source: String) -> [ReplyBlock] {
         let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        guard lines.count <= 600 else { return [.paragraph(AttributedString(source))] }
         var blocks: [ReplyBlock] = []
         var paragraph: [String] = []
         var index = 0
@@ -407,6 +434,7 @@ private enum ReplyMarkdown {
                 index += 1
                 var rows = [header.map(inline)]
                 while index < lines.count, lines[index].contains("|"), !Task.isCancelled {
+                    guard rows.count * columns.count < 512 else { return [.paragraph(AttributedString(source))] }
                     var row = cells(lines[index])
                     guard !row.isEmpty, row.count <= columns.count else { break }
                     row.append(contentsOf: repeatElement("", count: columns.count - row.count))

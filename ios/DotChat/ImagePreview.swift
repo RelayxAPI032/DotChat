@@ -1,7 +1,9 @@
 import CryptoKit
+import CoreTransferable
 import Photos
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct PhotoSource: Identifiable, Sendable {
     let chat: String
@@ -22,6 +24,19 @@ struct PhotoSource: Identifiable, Sendable {
 struct PhotoSelection: Identifiable {
     let photos: [PhotoSource]
     let id: String
+}
+
+// Export the encoded original on demand. Constructing a SwiftUI Image for
+// each 8K original in the transcript can force full-resolution decoding.
+struct SharedImage: Transferable {
+    let store: Store
+    let source: PhotoSource
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .image) { item in
+            try await item.store.imageCache.original(item.source, api: item.store.api)
+        }
+    }
 }
 
 // Unsynced images have no server fallback. Keep cold originals in protected,
@@ -131,6 +146,10 @@ private actor ThumbnailDecoder {
 
 @MainActor final class MessageImageCache {
     private let originals = NSCache<NSString, ImageOriginal>()
+    // The large provider originals are private, unlinked, file-backed mappings.
+    // Retain a bounded number after sync so Save still exports the original.
+    private let syncedOriginals = NSCache<NSString, ImageOriginal>()
+    private var mappedCosts: [String: Int] = [:]
     // Keep a handle for every unsynced file, but only the recent 24 MiB
     // (at most six originals) remain resident after background writes.
     private var localImages: [String: ImageOriginal] = [:]
@@ -143,6 +162,8 @@ private actor ThumbnailDecoder {
     init() {
         originals.countLimit = 24
         originals.totalCostLimit = 32 * 1024 * 1024
+        syncedOriginals.countLimit = 8
+        syncedOriginals.totalCostLimit = 512 * 1024 * 1024
         thumbnails.countLimit = 64
         thumbnails.totalCostLimit = 16 * 1024 * 1024
         previews.countLimit = 8
@@ -155,6 +176,8 @@ private actor ThumbnailDecoder {
         resident.removeAll()
         localImages.removeAll()
         originals.removeAllObjects()
+        syncedOriginals.removeAllObjects()
+        mappedCosts.removeAll()
         thumbnails.removeAllObjects()
         previews.removeAllObjects()
     }
@@ -170,7 +193,13 @@ private actor ThumbnailDecoder {
     }
 
     func seed(_ image: GeneratedImage, for source: PhotoSource) {
-        keepLocal(ImageOriginal(.bytes(image.bytes)), id: source.id, cost: image.bytes.count)
+        let original = ImageOriginal(.bytes(image.bytes))
+        if image.bytes.count > ImageGenService.maxBytes {
+            localImages[source.id] = original
+            mappedCosts[source.id] = image.bytes.count
+        } else {
+            keepLocal(original, id: source.id, cost: image.bytes.count)
+        }
         previews.setObject(image.preview, forKey: source.id as NSString, cost: image.preview.cost)
     }
 
@@ -188,6 +217,10 @@ private actor ThumbnailDecoder {
 
     func releaseLocal(_ source: PhotoSource) {
         guard let original = localImages.removeValue(forKey: source.id) else { return }
+        if let cost = mappedCosts.removeValue(forKey: source.id) {
+            syncedOriginals.setObject(original, forKey: source.id as NSString, cost: cost)
+            return
+        }
         if let index = resident.firstIndex(where: { $0.id == source.id }) {
             let entry = resident.remove(at: index)
             originals.setObject(original, forKey: entry.id as NSString, cost: entry.cost)
@@ -231,7 +264,7 @@ private actor ThumbnailDecoder {
         let key = source.id as NSString
         let revision = generation
         let data: Data
-        if let image = localImages[source.id] ?? originals.object(forKey: key) {
+        if let image = localImages[source.id] ?? syncedOriginals.object(forKey: key) ?? originals.object(forKey: key) {
             data = try await image.read()
         } else if let encoded = source.base64 {
             let image = ImageOriginal(.encoded(encoded))
@@ -389,11 +422,10 @@ struct ImageLightbox: View {
                         .glassEffect(.regular, in: .capsule)
                 }
                 Spacer()
-                if let shared, shared.id == current {
+                if let shared, shared.id == current, let source = selection.photos.first(where: { $0.id == current }) {
                     saveButton
-                    let image = Image(uiImage: shared.photo.original)
                     let preview = Image(uiImage: shared.photo.display)
-                    ShareLink(item: image, preview: SharePreview("图片", image: preview)) {
+                    ShareLink(item: SharedImage(store: store, source: source), preview: SharePreview("图片", image: preview)) {
                         Label("分享", systemImage: "square.and.arrow.up")
                     }
                 } else { Color.clear.frame(width: 44, height: 44) }

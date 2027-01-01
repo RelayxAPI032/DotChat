@@ -1,5 +1,8 @@
 // Runs on the same macOS runner as Simulator. No real account or project.
 import { createServer } from 'node:tls';
+import { createServer as createHTTPS } from 'node:https';
+import { crc32, deflateSync } from 'node:zlib';
+import { once } from 'node:events';
 import { connect } from 'node:net';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -40,7 +43,8 @@ const engine = {
 const {app,auth}=await createApp(join(dir,'data'),engine,[{name:'测试项目',id:'demo',root:workspace,writable:true}]);
 await app.listen({host:'127.0.0.1',port:0});
 const service=app.server.address().port;
-const tls = createServer({cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem'))},client=>{
+const credentials = {cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem'))};
+const tls = createServer(credentials,client=>{
   const target=connect(service,'127.0.0.1');
   client.on('error',()=>target.destroy());
   target.on('error',()=>client.destroy());
@@ -48,6 +52,61 @@ const tls = createServer({cert:readFileSync(join(dir,'cert.pem')),key:readFileSy
   target.on('close',()=>client.destroy());
   client.pipe(target).pipe(client);
 });
+
+// Real 4096 x 3072 RGB PNG, 36 MiB without compression. No third-party API,
+// photos, provider credentials or generated fixture files are needed.
+function largePNG() {
+  const uint32=n=>{const b=Buffer.alloc(4);b.writeUInt32BE(n);return b};
+  function chunk(name,bytes) {
+    const type=Buffer.from(name);
+    return Buffer.concat([uint32(bytes.length),type,bytes,uint32(crc32(bytes,crc32(type)))]);
+  }
+  const width=4096,height=3072,stride=width*3+1;
+  const rows=Buffer.alloc(stride*height);
+  for(let y=0;y<height;y++)rows.fill((y>>4)&255,y*stride+1,(y+1)*stride);
+  const header=Buffer.concat([uint32(width),uint32(height),Buffer.from([8,2,0,0,0])]);
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),
+    chunk('IDAT',deflateSync(rows,{level:0})),chunk('IEND',Buffer.alloc(0))]);
+}
+let picture;
+let generations=0,downloads=0;
+const provider=createHTTPS(credentials,async(req,res)=>{
+  try {
+    if(req.method==='POST' && req.url?.startsWith('/v1/images/')) {
+      const body=[];
+      for await(const part of req)body.push(part);
+      if(!req.headers.authorization){res.writeHead(401).end();return}
+      res.setHeader('Content-Type','application/json');
+      picture ??= largePNG();
+      if(req.url==='/v1/images/edits') {
+        if(!Buffer.concat(body).includes('Content-Type: image/jpeg')){res.writeHead(400).end();return}
+        // Exercise both JSON escapes and a data URL spanning many chunks.
+        const encoded=picture.toString('base64').replaceAll('/','\\/');
+        res.end('{"data":[{"url":"data:image/png;base64,'+encoded+'"}]}');
+        return;
+      }
+      const {prompt}=JSON.parse(Buffer.concat(body));
+      if(prompt==='内嵌大图'){
+        res.end(JSON.stringify({data:[{b64_json:picture.toString('base64')}]}));
+        return;
+      }
+      if(++generations!==1){res.writeHead(409).end();return}
+      res.end(JSON.stringify({data:[{url:'https://127.0.0.1:'+provider.address().port+'/download'}]}));
+      return;
+    }
+    if(req.url==='/download' && !req.headers.authorization && picture){
+      if(++downloads===1){res.writeHead(503).end();return}
+      res.setHeader('Content-Type','image/png');
+      // Use chunked transfer to exercise the running byte count.
+      res.write(picture.subarray(0,1024));
+      res.end(picture.subarray(1024));
+      return;
+    }
+    res.writeHead(400).end();
+  } catch {res.destroy()}
+});
+provider.listen(0,'127.0.0.1');
+await once(provider,'listening');
 tls.listen(0,'127.0.0.1',()=>{
-  writeFileSync(join(dir,'ready'),tls.address().port+' '+auth.issue()+'\n',{mode:0o600});
+  writeFileSync(join(dir,'ready'),tls.address().port+' '+auth.issue()+' '+provider.address().port+'\n',{mode:0o600});
 });

@@ -90,13 +90,13 @@ struct API: Codable, Sendable {
         try await perform(request(path, query: query))
     }
 
-    func get<T: Decodable & Sendable>(
+    @concurrent func get<T: Decodable & Sendable>(
         _ path: String, query: [String: String] = [:]
     ) async throws -> T {
         try decode(await raw(path, query: query))
     }
 
-    func post<B: Encodable & Sendable, T: Decodable & Sendable>(
+    @concurrent func post<B: Encodable & Sendable, T: Decodable & Sendable>(
         _ path: String, _ body: B
     ) async throws -> T {
         var req = try request(path)

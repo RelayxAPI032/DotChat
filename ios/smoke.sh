@@ -30,13 +30,23 @@ for _ in {1..30}; do
   if test -s "$work/ready"; then break; fi
   sleep 1
 done
-read -r port code < "$work/ready"
+read -r port code images < "$work/ready"
 echo "::add-mask::$code"
-SIMCTL_CHILD_DOTCHAT_TEST_PORT="$port" SIMCTL_CHILD_DOTCHAT_TEST_CODE="$code" \
-  xcrun simctl launch --terminate-running-process "$device" "$bundle" -smoke
 container=$(xcrun simctl get_app_container "$device" "$bundle" data)
 marker="$container/Documents/smoke.txt"
-for _ in {1..90}; do
+checkpoint="$container/Documents/smoke-stage.txt"
+rm -f -- "$marker" "$checkpoint"
+SIMCTL_CHILD_DOTCHAT_TEST_PORT="$port" SIMCTL_CHILD_DOTCHAT_TEST_CODE="$code" SIMCTL_CHILD_DOTCHAT_IMAGE_PORT="$images" \
+  xcrun simctl launch --terminate-running-process "$device" "$bundle" -smoke -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+last=''
+for _ in {1..150}; do
+  if test -s "$checkpoint"; then
+    current=$(cat "$checkpoint")
+    if [[ "$current" != "$last" ]]; then
+      printf 'Simulator: %s\n' "$current"
+      last="$current"
+    fi
+  fi
   if test -s "$marker"; then
     cat "$marker"
     grep -qx PASS "$marker"

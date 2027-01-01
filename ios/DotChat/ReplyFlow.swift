@@ -16,6 +16,12 @@ import Observation
     @ObservationIgnored private var lastTick = ContinuousClock.now
 
     func offer(id: String, full: String, previous: String) {
+        // Long responses are already coalesced by the transport. Recounting
+        // every grapheme and replaying them on each frame can starve input.
+        guard full.utf8.count <= 8192 else {
+            if activeID != nil { finish() }
+            return
+        }
         guard full != previous else { return }
         if activeID != id {
             finish()
@@ -47,7 +53,7 @@ import Observation
         lastTick = now
         drain = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for:.milliseconds(16)) } catch { return }
+                do { try await Task.sleep(for:.milliseconds(32)) } catch { return }
                 guard let self, self.activeID == id else { return }
                 self.tick()
                 if self.activeID == nil { return }

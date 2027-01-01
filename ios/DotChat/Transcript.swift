@@ -22,7 +22,6 @@ private struct MessageHistory: View {
     @State private var position = ScrollPosition(idType: String.self)
     @State private var browsingHistory = false
     @State private var nearBottom = true
-    @State private var contentOverflows = false
 
     var body: some View {
         ScrollView {
@@ -57,38 +56,32 @@ private struct MessageHistory: View {
         .contentMargins(.bottom,12,for:.scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize,axes:.vertical)
-        .defaultScrollAnchor(.top,for:.initialOffset)
+        .defaultScrollAnchor(.bottom,for:.initialOffset)
         .defaultScrollAnchor(.top,for:.alignment)
-        .defaultScrollAnchor(.top,for:.sizeChanges)
+        // Let the scroll view compensate for keyboard, composer and lazy row
+        // size changes. Never issue another scroll from a geometry callback.
+        .defaultScrollAnchor(browsingHistory ? .top : .bottom, for: .sizeChanges)
         .scrollPosition($position)
-        .onScrollGeometryChange(for:HistoryMetrics.self) { g in
-            let height = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom
-            let excess = height - g.containerSize.height
-            return HistoryMetrics(height:Int(height.rounded()),overflows:excess > 1,
-                near:excess <= 16 || excess - g.contentOffset.y - g.contentInsets.top <= 16)
-        } action: { old, latest in
-            nearBottom = latest.near
-            contentOverflows = latest.overflows
-            if !latest.overflows { browsingHistory = false }
-            if !browsingHistory && latest.overflows && (abs(latest.height - old.height) > 2 || !old.overflows) {
-                position.scrollTo(edge:.bottom)
-            }
+        .onScrollGeometryChange(for: Bool.self) { g in
+            g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height <= 16
+        } action: { _, near in
+            if nearBottom != near { nearBottom = near }
         }
         .onScrollPhaseChange { old, phase, context in
             if phase == .interacting { browsingHistory = true }
             guard phase == .idle, old == .interacting || old == .decelerating else { return }
             let g = context.geometry
             let gap = g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height
-            browsingHistory = gap > 16 && contentOverflows
+            browsingHistory = gap > 16
         }
         .onChange(of:store.messages.last?.id) {
             if store.messages.last?.role == "user" || store.generatingImage {
                 browsingHistory = false
-                if contentOverflows { goToLatest() }
+                if !nearBottom { goToLatest() }
             }
         }
         .overlay(alignment:.bottom) {
-            if browsingHistory && !nearBottom && contentOverflows {
+            if browsingHistory && !nearBottom {
                 Button("回到最新消息",systemImage:"arrow.down",action:goToLatest)
                     .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
                     .controlSize(.large).padding(.bottom,8)
@@ -132,12 +125,6 @@ private struct MessageHistory: View {
         browsingHistory = false
         withAnimation(reduceMotion ? nil : .smooth(duration:0.25)) { position.scrollTo(edge:.bottom) }
     }
-}
-
-private struct HistoryMetrics: Equatable {
-    let height: Int
-    let overflows: Bool
-    let near: Bool
 }
 
 private struct DeliveryIssue: View {
@@ -311,6 +298,15 @@ private struct TranscriptRow: View {
         let photos = PhotoSource.sent(message, chat: store.current.id)
         if let active = store.activeImage, active.assistant.id == message.id {
             ImageGenProgressCard(started: active.started, size: active.size, complete: false)
+        } else if let failure = store.downloadError(for: message.id) {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(failure, systemImage: "exclamationmark.triangle").font(.callout)
+                ViewThatFits(in: .horizontal) {
+                    HStack { downloadActions }
+                    VStack(alignment: .leading) { downloadActions }
+                }
+                .buttonStyle(.glass)
+            }
         } else if message.role == "assistant" && !photos.isEmpty {
             ForEach(photos) { photo in
                 GeneratedImageCard(store: store, source: photo) {
@@ -320,6 +316,12 @@ private struct TranscriptRow: View {
         } else {
             textReply
         }
+    }
+
+    @ViewBuilder private var downloadActions: some View {
+        Button("重新下载", systemImage: "arrow.clockwise") { store.resumeDownload(message.id, restorePrompt: false) }
+            .disabled(store.presentingReply)
+        Button("取回提示词") { store.resumeDownload(message.id, restorePrompt: true) }
     }
 
     private var textReply: some View {
@@ -359,7 +361,7 @@ private struct TranscriptRow: View {
     private func prepare(_ source: Message, send: Bool) {
         pendingText = source.text
         sendImmediately = send
-        if !store.draftStatus.isEmpty || !store.draftAttachments.isEmpty {
+        if store.composing || !store.draftStatus.isEmpty || !store.draftAttachments.isEmpty {
             replaceDraft = true
         } else {
             usePendingText()

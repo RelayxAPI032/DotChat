@@ -80,7 +80,7 @@ import UIKit
                 }
                 #if DEBUG && targetEnvironment(simulator)
                 if CommandLine.arguments.contains("-smoke") {
-                    Task { await SimulatorChecks.run() }
+                    Task { await SimulatorChecks.run { store = $0 } }
                     return
                 }
                 #endif
@@ -230,7 +230,7 @@ private struct Home: View {
     @State private var previous: Chat?
     @Environment(\.verticalSizeClass) private var verticalSize
     @Environment(\.colorSchemeContrast) private var contrast
-    @FocusState private var editing: Bool
+    @State private var editing = false
 
     private func chooseTab(_ next: Destination) {
         guard !revoking, tab != next else { return }
@@ -489,6 +489,14 @@ private struct Home: View {
                 }
             }
             if CommandLine.arguments.contains("-previewSettings") { chooseTab(.account) }
+            if CommandLine.arguments.contains("-previewImageEdit") {
+                store.imageMode = true
+                if let data = UIImage(named: "DotMascot")?.pngData() {
+                    store.attachments = [Attachment(name: "参考图.png", data: data.base64EncodedString())]
+                }
+                store.draft = "保留原来的构图，\n把背景换成清晨的天空。"
+                editing = true
+            }
         }
         #endif
         .alert("提示", isPresented:Binding(get:{store.error != nil},set:{if !$0 { store.error = nil }})) {
@@ -533,7 +541,7 @@ private struct Home: View {
     }
 
     private var showSuggestions: Bool {
-        !store.imageMode && !store.webSearchMode && !store.deepThinking &&
+        !store.imageMode && !store.webSearchMode && !store.deepThinking && !store.composing &&
             store.draftAttachments.isEmpty && store.draftStatus.isEmpty
     }
 
