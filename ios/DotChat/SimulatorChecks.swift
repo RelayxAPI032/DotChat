@@ -38,7 +38,11 @@ import ImageIO
             stage = "整段推送的逐字展示"
             test.draft = "整段推送"
             test.send()
-            try await wait { !test.current.busy && test.flow.activeID != nil && !test.flow.visible.isEmpty }
+            do {
+                try await wait { !test.current.busy && test.flow.activeID != nil && !test.flow.visible.isEmpty }
+            } catch {
+                throw APIError("等待逐字展示超时，状态 \(test.current.status)，消息数 \(test.messages.count)，末条字数 \(test.messages.last?.text.count ?? 0)，实时连接 \(test.online)，发送失败 \(test.deliveryFailure != nil)")
+            }
             let full = test.messages.last?.text ?? ""
             guard full.hasSuffix("**检查完成**"), full.contains("👨‍👩‍👦") else { throw APIError("回复不完整") }
             var previous = ""

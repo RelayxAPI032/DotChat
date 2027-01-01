@@ -122,6 +122,9 @@ struct DraftStatus: Equatable, Sendable {
     var fetchingModels = false
     var catalogUnavailable = false
     let flow = ReplyFlow()
+    // A completed header can precede the first text via HTTPS or buffered WSS.
+    // Track the local turn independently of the server's running status.
+    @ObservationIgnored private var livePromptID: String?
     var activeModel: ModelOption? {
         if !current.model.isEmpty { return models.first { $0.id == current.model } }
         return models.first { $0.isDefault == true } ?? (models.count == 1 ? models.first : nil)
@@ -609,6 +612,7 @@ struct DraftStatus: Equatable, Sendable {
     }
 
     func disconnect() {
+        livePromptID = nil
         running = false
         saveSoon(immediate:true)
         monitor?.cancel()
@@ -706,6 +710,7 @@ struct DraftStatus: Equatable, Sendable {
                 flushDeltas()
                 updateCurrent(c)
                 if c.status == "stopped" || c.status == "interrupted" || c.status == "failed" {
+                    livePromptID = nil
                     flow.finish()
                 }
             }
@@ -748,8 +753,12 @@ struct DraftStatus: Equatable, Sendable {
             if m.role == "user" { delivered(m.id, in:current.id) }
             deltas[m.id] = nil
             let index = messages.lastIndex(where: { $0.id == m.id })
-            if m.role == "assistant", current.busy || flow.activeID == m.id {
+            let previousIndex = (index ?? messages.count) - 1
+            let promptID = m.replyTo ?? (previousIndex >= 0 ? messages[previousIndex].id : nil)
+            let live = livePromptID != nil && promptID == livePromptID
+            if m.role == "assistant", current.busy || flow.activeID == m.id || live {
                 flow.offer(id:m.id, full:m.text, previous:index.map { messages[$0].text } ?? "")
+                if live && (!m.text.isEmpty || m.proposal != nil) { livePromptID = nil }
             }
             if let index { messages[index] = m }
             else { messages.append(m) }
@@ -799,9 +808,13 @@ struct DraftStatus: Equatable, Sendable {
         let last = messages.last
         floor = page.seq
         hasLivePage = online && page.seq >= 0
-        if let row = page.messages.last, row.role == "assistant", last?.id == row.id,
-           current.busy || flow.activeID == row.id {
-            flow.offer(id:row.id, full:row.text, previous:last?.text ?? "")
+        let promptID = page.messages.last?.replyTo ?? page.messages.dropLast().last?.id
+        let live = livePromptID != nil && promptID == livePromptID
+        if let row = page.messages.last, row.role == "assistant",
+           live || (last?.id == row.id && (current.busy || flow.activeID == row.id)) {
+            let previous = last?.id == row.id ? (last?.text ?? "") : ""
+            flow.offer(id:row.id, full:row.text, previous:previous)
+            if live && (!row.text.isEmpty || row.proposal != nil) { livePromptID = nil }
         } else { flow.finish() }
         // Maintain already paged-in history when an overlapping snapshot arrives.
         let historyChanged = current.id == "dots" && dotPageRevision != (page.historyRevision ?? 0)
@@ -847,6 +860,7 @@ struct DraftStatus: Equatable, Sendable {
         attachments = item?.attachments ?? []
     }
     private func switchTo(_ c: Chat) {
+        livePromptID = nil
         flushDeltas()
         flow.finish()
         rememberPage()
@@ -1285,6 +1299,7 @@ struct DraftStatus: Equatable, Sendable {
                             mode:c.mode, projectId:c.projectId, attachments:attachments, sentAt:c.id == "dots" ? sent : nil)
         effortOverrides[c.id] = body.effort == c.effort ? nil : (c.model, c.effort, body.effort)
         let item = PendingSend(body:body, chat:c, created:sent)
+        livePromptID = body.requestId
         imageCache.seed(body.attachments, chat: body.id, message: body.requestId, project: body.projectId,
                         draft: draftAttachments)
         delivery.pending[c.id] = item
@@ -1382,6 +1397,7 @@ struct DraftStatus: Equatable, Sendable {
         } else { keepCopy(item) }
     }
     func cancelSend() {
+        livePromptID = nil
         let id = current.id
         guard let item = delivery.pending.removeValue(forKey:id) else { return }
         attempts.removeValue(forKey:id)?.cancel()
@@ -1443,6 +1459,7 @@ struct DraftStatus: Equatable, Sendable {
         }
     }
     func stop() {
+        livePromptID = nil
         if let task = imageTasks[current.id] { task.cancel(); return }
         flow.finish()
         if delivery.pending[current.id] != nil { cancelSend(); return }
