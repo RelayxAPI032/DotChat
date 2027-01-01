@@ -131,16 +131,25 @@ X-Content-Type-Options nosniff.
 ## Conversation and generated image titles
 
 Paired devices share the title settings. `GET /titles` and successful
-`POST /titles` return `{enabled,model,instructions,pending,completed,failed}`.
-The initial defaults are `true`, `"codex-review"` and `""`. The final three
+`POST /titles` return `{enabled,model,instructions,pending,completed,failed,canTest,issue?}`.
+Clients paired to pre-1.7.1 servers must tolerate the absence of `canTest`
+and `issue`. The initial defaults are `true`, `"codex-review"` and `""`. The three numeric
 fields count outstanding, successful and failed model jobs for the current
-or most recent batch. Progress is in memory. Settings and titles persist.
+or most recent batch. Progress and the sanitized latest failure reason
+(`issue`) are in memory. Settings and titles persist.
 
 - Send `{action:"settings",enabled:Bool,model:String,instructions:String}` to
   replace the settings and cancel pending work. Enter a provider model ID
   (1–180 UTF-16 units without whitespace), independently of the chat picker.
   Instructions are optional in content, up to 1000 UTF-16 units. Use the
   empty string for the default style.
+- If `canTest` is true, send `{action:"test"}` to try the saved model and
+  style with one fixed example, even if automatic naming is off. This
+  consumes one request, does not read chat history, does not write a title
+  or reset counters, and returns an additional `sample` string. No fallback
+  is accepted for this check. A busy worker returns 409. A failed model
+  check returns 422 with a sanitized message. The check times out after
+  24 seconds to stay within the client's request timeout.
 - Send `{action:"organize"}` to fill up to 50 missing or fallback titles,
   or `{action:"organize",id:UUID}` to regenerate a particular chat title
   and up to 49 of its visible generated image titles. Explicit requests
@@ -154,7 +163,10 @@ When enabled, new chats and generated images are named asynchronously.
 The title model receives a short excerpt of the first user request or the
 corresponding image prompt and the configured style, without attachments.
 Each title can incur a separate model charge. A single worker uses fresh
-ephemeral, tool-isolated Codex sessions with a 20-second deadline. Missing
+ephemeral, tool-isolated Codex sessions with a 60-second deadline per title.
+Both base and developer instructions are supplied at thread creation.
+The turn inherits that thread's read-only policy and model and explicitly
+keeps the environment list empty. Missing
 isolation support or a failed model request uses a local fallback. Chat
 headers can include `titleSource` (`manual`, `auto`, or `fallback`). New titles
 use ordinary chat events without changing message history or chat order.

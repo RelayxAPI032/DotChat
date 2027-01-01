@@ -255,6 +255,11 @@ import ImageIO
         let custom: TitleStatus = try await api.post("/titles", TitleRequest(action: "settings", enabled: true,
             model: "relay-demo", instructions: "整理成简短标题"))
         guard custom.model == "relay-demo" else { throw APIError("无法独立更换标题模型") }
+        let check: TitleStatus = try await api.post("/titles", TitleRequest(action: "test"))
+        guard check.canTest == true, check.sample == "资料库联调", check.model == custom.model,
+              check.pending == 0, check.completed == custom.completed, check.failed == custom.failed else {
+            throw APIError("标题模型测试没有返回示例或修改了批次进度")
+        }
         let picture = try await LibraryContent.read(bytes, item: item)
         guard let display = picture.image, picture.bytes == bytes else { throw APIError("无法预览图像") }
         let stroke = LibraryStroke(points: [.zero, CGPoint(x: 1, y: 1)], ink: .red, width: 0.05)

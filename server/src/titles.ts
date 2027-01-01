@@ -2,6 +2,7 @@ import {z} from 'zod';
 import type {FastifyInstance} from 'fastify';
 import {fail, type Turns} from './turns.js';
 import type {Chat} from './database.js';
+import {TitleError, titleIssue} from './title-error.js';
 
 const settings=z.strictObject({
   enabled:z.boolean(), model:z.string().trim().min(1).max(180).regex(/^[^\s\p{Cc}]+$/u),
@@ -9,6 +10,7 @@ const settings=z.strictObject({
 });
 const body=z.discriminatedUnion('action',[
   settings.extend({action:z.literal('settings')}),
+  z.strictObject({action:z.literal('test')}),
   z.strictObject({action:z.literal('organize'),id:z.uuid().optional()}),
 ]);
 type Work={id:string; image?:string};
@@ -27,6 +29,7 @@ export class Titles {
   private active?:AbortController;
   private completed=0;
   private failed=0;
+  private issue?:string;
 
   constructor(private turns:Turns){
     this.db=turns.db.db;
@@ -38,15 +41,21 @@ export class Titles {
   stop(){
     this.active?.abort();
     this.queue.clear();
+    this.resetCounts();
+  }
+  private resetCounts(){
     this.completed=this.failed=0;
+    this.issue=undefined;
   }
   private status(){
-    return {...this.config,pending:this.queue.size,completed:this.completed,failed:this.failed};
+    return {...this.config,pending:this.queue.size,completed:this.completed,failed:this.failed,
+      canTest:true,issue:this.issue};
   }
   routes(app:FastifyInstance){
     app.get('/titles',async()=>this.status());
     app.post('/titles',{bodyLimit:16384},async request=>{
       const change=body.parse(request.body);
+      if(change.action==='test')return this.testModel();
       if(change.action==='settings'){
         const {action,...next}=change;
         this.db.prepare('INSERT OR REPLACE INTO title_settings VALUES(1,?)').run(JSON.stringify(next));
@@ -55,6 +64,40 @@ export class Titles {
       }else this.organize(change.id);
       return this.status();
     });
+  }
+
+  private async requestTitle(kind:'image'|'chat',text:string,controller:AbortController,limit:number){
+    const {model,instructions}=this.config;
+    const timeout=setTimeout(()=>controller.abort(new TitleError('timeout')),limit);
+    try{
+      if(!this.turns.engine.title)throw new TitleError('isolation');
+      const result=await this.turns.engine.title({kind,model,instructions,text},controller.signal);
+      controller.signal.throwIfAborted();
+      const title=result.trim().replace(/^(?:标题[:：]\s*)?["“「《]*|["”」》。]+$/gu,'').trim();
+      if(!title||title.length>72||/[\p{Cc}\p{Cf}]/u.test(title)||excerpt(title)!==title)throw new TitleError('format');
+      return title;
+    }catch(error){
+      if(controller.signal.aborted)throw controller.signal.reason;
+      throw error;
+    }finally{clearTimeout(timeout)}
+  }
+
+  // This uses the same provider, isolated thread and response validation as
+  // history repair. It must never report a local fallback as a successful test.
+  private async testModel(){
+    if(this.active||this.queue.size)fail(409,'正在处理标题，请稍后再测试。');
+    const controller=this.active=new AbortController();
+    const config=this.config;
+    try{
+      const sample=await this.requestTitle('chat','为周末读书会安排阅读和讨论时间。',controller,24_000);
+      return {...this.status(),sample};
+    }catch(error){
+      if(config!==this.config)fail(409,'标题设置已更改，请重新测试。');
+      fail(422,titleIssue(error));
+    }finally{
+      this.active=undefined;
+      if(this.queue.size)setImmediate(()=>this.next());
+    }
   }
 
   // Legacy headers have no origin flag. Only replace a title when it is exactly
@@ -81,7 +124,7 @@ export class Titles {
     if(this.queue.size)fail(409,'正在整理标题，请稍后再试');
     const specific=id?this.turns.db.get(id):undefined;
     if(id&&!specific)fail(404,'对话不存在');
-    this.completed=this.failed=0;
+    this.resetCounts();
     for(const c of specific?[specific]:this.turns.db.list()){
       if(c.id==='dots'||c.archived||this.turns.busy(c.id)){
         if(id)fail(409,'请先取消归档并等待本轮对话结束');
@@ -104,57 +147,57 @@ export class Titles {
   add(id:string,image?:string){
     if(id==='dots'||!this.config.enabled||!this.turns.engine.title||this.turns.closed)return;
     if(this.queue.size>=100)return;
-    if(!this.queue.size)this.completed=this.failed=0;
+    if(!this.queue.size)this.resetCounts();
     this.enqueue(id,image);
   }
   private enqueue(id:string,image?:string){
     this.queue.set(image?'image:'+image:id,{id,image});
-    if(!this.active)setImmediate(()=>this.next());
+    if(!this.active&&this.queue.size===1)setImmediate(()=>this.next());
   }
   private next(){
     if(this.active||!this.queue.size||this.turns.closed)return;
     const [key,work]=this.queue.entries().next().value!;
     const controller=this.active=new AbortController();
-    const timeout=setTimeout(()=>controller.abort(),20_000);
-    void this.generate(work,controller.signal).catch(()=>{this.failed++}).finally(()=>{
-      clearTimeout(timeout);
+    void this.generate(work,controller).catch(()=>{
+      if(this.queue.get(key)!==work)return;
+      this.failed++;
+      this.issue=titleIssue(new TitleError('storage'));
+    }).finally(()=>{
       if(this.queue.get(key)===work)this.queue.delete(key);
       this.active=undefined;
       if(this.queue.size)setImmediate(()=>this.next());
     });
   }
-  private async generate({id,image}:Work,signal:AbortSignal){
+  private async generate({id,image}:Work,controller:AbortController){
     const c=this.turns.db.get(id);
     if(!c||c.archived)return;
     const text=excerpt(this.source(c,image));
     if(!text)return;
     const config=this.config;
-    let title='',fallback=false;
+    let title:string,issue:string|undefined;
     try{
-      if(!this.turns.engine.title)throw Error();
-      const result=await this.turns.engine.title({
-        kind:image?'image':'chat',model:config.model,instructions:config.instructions,text,
-      },signal);
-      title=result.trim().replace(/^(?:标题[:：]\s*)?["“「《]*|["”」》。]+$/gu,'').trim();
-      if(!title||title.length>72||/[\p{Cc}\p{Cf}]/u.test(title)||excerpt(title)!==title)throw Error();
-    }catch{
-      fallback=true;
+      title=await this.requestTitle(image?'image':'chat',text,controller,60_000);
+    }catch(error){
+      issue=titleIssue(error);
       title=shorten(text.replace(/^(?:请|帮我|生成|创建|设计|绘制|画|一张|一个|一间)+/u,'').trim()||text,20);
     }
     if(config!==this.config||this.turns.closed||!this.db.isOpen)return;
     const current=this.turns.db.get(id);
     if(!current||current.archived||excerpt(this.source(current,image))!==text)return;
-    if(fallback)this.failed++;
+    const fallback=issue!==undefined;
     if(image){
       this.db.prepare('INSERT INTO image_titles VALUES(?,?,?) ON CONFLICT(message_id) DO UPDATE SET title=excluded.title,fallback=excluded.fallback WHERE image_titles.fallback=1 OR excluded.fallback=0')
         .run(image,title,Number(fallback));
     }else{
-      if(this.turns.busy(id)||current.title!==c.title||(fallback&&current.titleSource==='auto'))return;
-      current.title=title;
-      current.titleSource=fallback?'fallback':'auto';
-      this.turns.db.save(current);
-      this.turns.push({type:'chat',chatId:id,chat:current});
+      if(this.turns.busy(id)||current.title!==c.title)return;
+      if(!fallback||current.titleSource!=='auto'){
+        current.title=title;
+        current.titleSource=fallback?'fallback':'auto';
+        this.turns.db.save(current);
+        this.turns.push({type:'chat',chatId:id,chat:current});
+      }
     }
-    if(!fallback)this.completed++;
+    if(issue){this.failed++;this.issue=issue}
+    else this.completed++;
   }
 }
