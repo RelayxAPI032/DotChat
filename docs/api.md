@@ -173,7 +173,8 @@ rewards. This is a best-effort UI check, not an attestation from the merchant.
 ### Visits and cleanup
 
 Dot assistant messages may include `browser:{visitId:UUID,count:Int}` pointing
-to the latest visit for this reply. The full message is updated while browsing.
+to the latest visit for this reply. Direct browser actions update the card as
+each page is visited. A Codex search card is delivered with the final text.
 WSS never includes JPEG bytes or browser state. Reads are shared by paired
 devices. A preview can expire independently of the surviving text reply.
 

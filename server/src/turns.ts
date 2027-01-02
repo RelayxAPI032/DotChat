@@ -382,7 +382,10 @@ export class Turns {
     if(this.active.get(a.c.id)!==a)return;
     if(!a.m.browser&&!a.m.text)a.m.created=Date.now();
     a.m.browser={visitId,count:(a.m.browser?.count??0)+1};
-    this.snapshot(a);
+    // Codex search visits may precede its final answer. Publish their card
+    // with the first text snapshot instead of sending an empty reply first.
+    // A user-requested live browser still shows each navigation immediately.
+    if(a.browser || a.m.text)this.snapshot(a);
   }
   private async summarizePage(a:Active, text:string, signal:AbortSignal) {
     const root=join(this.dir,'work');

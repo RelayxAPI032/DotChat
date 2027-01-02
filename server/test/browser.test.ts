@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { BrowserContext, Page } from 'playwright-core';
 import { createApp } from '../src/app.js';
+import type { Message } from '../src/database.js';
 import type { CodexEngine, RunInput } from '../src/types.js';
 import { publicAddress } from '../src/browserNetwork.js';
 import { SiteSession } from '../src/browserSession.js';
@@ -120,8 +121,32 @@ async function fixture(t:TestContext) {
   const finish=async()=>{await turns.active.get('dots')?.completion;};
   const submit=(plan:BrowserPlan,requestId=randomUUID())=>post('/dots/browser/run',{requestId,plan});
   const approve=(allow:boolean)=>post('/approve',{id:'dots',approvalId:latest().approvals[0].id,allow});
-  return {app,turns,service,calls,post,get,pair,page,save,latest,finish,submit,approve};
+  return {app,turns,service,calls,post,get,pair,page,save,latest,finish,submit,approve,headers};
 }
+
+test('Dot search card first arrives with final text and matches the HTTPS snapshot',async t=>{
+  const {app,post,get,headers,finish}=await fixture(t);
+  const socket=await app.injectWS('/events',{headers});
+  t.after(()=>socket.terminate());
+  const messages:Message[]=[];
+  let completed=false;
+  socket.on('message',data=>{
+    const frame=JSON.parse(data.toString());
+    if(frame.chatId!=='dots')return;
+    if(frame.message?.role==='assistant')messages.push(frame.message);
+    if(frame.chat?.status==='completed')completed=true;
+  });
+  const requestId=randomUUID();
+  assert.equal((await post('/send',{id:'dots',requestId,text:'模拟网页回复'})).statusCode,200);
+  await finish();
+  await t.waitFor(()=>assert.equal(completed,true));
+  const cards=messages.filter(m=>m.browser);
+  assert.ok(cards.length>0);
+  assert.ok(messages.every(m=>!m.tools.length && !m.diff && !m.usage));
+  assert.ok(cards.every(m=>m.text==='最后的答复' && m.replyTo===requestId && m.browser?.count===1));
+  assert.deepEqual(cards.at(-1),(await get('/messages?id=dots')).json().messages.at(-1));
+  socket.terminate();
+});
 
 test('Dot visits require authorization, survive refresh, and are cleared together with references',async t=>{
   const {app,post,get,finish,latest,turns}=await fixture(t);

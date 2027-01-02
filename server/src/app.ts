@@ -127,7 +127,7 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
         row.tools=[];
         row.diff='';
         row.usage='';
-        row.browser=references.get(row.id);
+        if(row.browser)row.browser=references.get(row.id);
       }
     }
     return {...page,seq,historyRevision:id==='dots' ? db.get(id)?.historyRevision??0 : undefined};

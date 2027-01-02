@@ -130,9 +130,21 @@ import ImageIO
             try await wait { test.readyForInput }
             test.draft = "模拟网页回复"
             test.send()
-            try await wait { !test.current.busy && test.messages.last?.browser?.count == 1 }
-            guard let browserReply = test.messages.last, browserReply.tools.isEmpty, browserReply.diff.isEmpty,
-                  browserReply.text == "已查阅活动页面。" else { throw APIError("Dot 回复混入工具详情") }
+            let browserPrompt = test.messages.last?.id
+            try await wait("未收到网页回复正文和预览") {
+                guard let row = test.messages.last, row.replyTo == browserPrompt else { return false }
+                return !test.current.busy && row.browser?.count == 1 && !row.text.isEmpty
+            }
+            guard let browserReply = test.messages.last, browserReply.role == "assistant",
+                  test.current.status == "completed" else { throw APIError("网页回复状态异常，\(test.current.status)") }
+            guard browserReply.tools.isEmpty, browserReply.diff.isEmpty, browserReply.usage.isEmpty else {
+                throw APIError("Dot 回复含工具 \(browserReply.tools.count) 项，差异 \(browserReply.diff.count) 字，用量 \(browserReply.usage.count) 字")
+            }
+            guard browserReply.text == "已查阅活动页面。" else {
+                throw APIError("网页回复正文不匹配，字数 \(browserReply.text.count)")
+            }
+            let restoredPage: Page = try await api.get("/messages", query: ["id": "dots"])
+            guard restoredPage.messages.last == browserReply else { throw APIError("网页回复的实时消息与历史不一致") }
             let history = try await api.browserHistory(messageID: browserReply.id)
             guard let visit = history.items.first, visit.id == browserReply.browser?.visitId,
                   visit.address?.absoluteString == "https://example.org/news",
