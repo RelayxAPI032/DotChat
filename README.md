@@ -96,7 +96,7 @@ npm test
 npm start
 ```
 
-在安装 Xcode 26、XcodeGen 2.49.1 的 Mac 上，从仓库根目录运行 `bash ios/build.sh`。工程由 `ios/project.yml` 生成。GitHub Actions 对 main 和手工构建保存未签名 IPA。分支构建会在 iOS 26 模拟器运行 HTTPS/WSS 联调，截图可单独手动启用。推送版本标签后由 Linux 测试和 iOS 构建共同控制发布。
+在安装 Xcode 26、XcodeGen 2.49.1 的 Mac 上，从仓库根目录运行 `bash ios/build.sh`。工程由 `ios/project.yml` 生成。GitHub Actions 对 main 和手工构建保存未签名 IPA。默认跳过模拟器，手动构建时可勾选 `simulator` 运行 iOS 26 模拟器 HTTPS/WSS 联调，或勾选 `screenshots` 同时运行联调和截图。推送正式版本标签后，Linux 测试和 iPhone 编译均通过才会发布两个包和校验清单。
 
 通信架构参考 [Orca](https://github.com/stablyai/orca) 和 [Codex App Server 协议](https://developers.openai.com/codex/app-server/)。独立客户端，需自行部署配套服务，不能直接填入 Orca 的配对码。
 

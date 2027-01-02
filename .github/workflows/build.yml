@@ -6,8 +6,12 @@ on:
     tags: ['v*', 'server-v*']
   workflow_dispatch:
     inputs:
+      simulator:
+        description: Run iOS 26 Simulator integration over HTTPS and WSS
+        type: boolean
+        default: false
       screenshots:
-        description: Capture light and dark launch screenshots in an iOS 26 simulator
+        description: Capture light and dark screenshots and run Simulator integration
         type: boolean
         default: false
 
@@ -15,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.screenshots && github.run_id || 'main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (inputs.simulator || inputs.screenshots) && github.run_id || 'main' }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
@@ -106,7 +110,7 @@ jobs:
           name: DotChat-offline-page
           path: ${{ runner.temp }}/browser-fixture
       - name: Build and install DotChat on iOS 26 simulator
-        if: github.ref_type == 'branch' || inputs.screenshots
+        if: inputs.simulator || inputs.screenshots
         working-directory: ios
         run: |
           set -euo pipefail
@@ -204,12 +208,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Set up Node for Simulator integration
-        if: github.ref_type == 'branch' || inputs.screenshots
+        if: inputs.simulator || inputs.screenshots
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
       - name: Test pairing and session recovery over HTTPS and WSS
-        if: github.ref_type == 'branch' || inputs.screenshots
+        if: inputs.simulator || inputs.screenshots
         working-directory: ios
         run: |
           bash smoke.sh "$DOTCHAT_SIMULATOR" io.dotchat.mobile
