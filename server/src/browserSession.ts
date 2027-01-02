@@ -120,7 +120,9 @@ export class SiteSession {
     this.browser = await chromium.launch({
       channel: this.config.executable ? undefined : 'chromium',
       executablePath: this.config.executable, headless:!headed, chromiumSandbox:true,
-      env:browserEnvironment(), proxy:this.tunnel.proxy, timeout:12_000,
+      // The first sandboxed launch on a cold Linux host can take longer than
+      // a navigation. Keep the independent per-page and whole-run limits.
+      env:browserEnvironment(), proxy:this.tunnel.proxy, timeout:30_000,
       args:['--disable-quic','--disable-background-networking','--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
       handleSIGINT:false, handleSIGHUP:false, handleSIGTERM:false
     });

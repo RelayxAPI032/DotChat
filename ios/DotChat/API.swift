@@ -107,6 +107,8 @@ struct API: Codable, Sendable {
     ) async throws -> T {
         var req = try request(path)
         req.httpMethod = "POST"
+        // The first frame also waits for a cold Chromium launch and navigation.
+        if path == "/dots/browser/login" { req.timeoutInterval = 60 }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
