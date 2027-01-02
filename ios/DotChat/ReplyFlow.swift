@@ -4,6 +4,7 @@ import Observation
 /// Presentation only. The transcript, cache and WebSocket cursor always hold the
 /// complete server value, even when the last few characters are still drawing.
 @MainActor @Observable final class ReplyFlow {
+    static let animationLimit = 1536
     private(set) var activeID: String?
     private(set) var visible = ""
     @ObservationIgnored private var target = ""
@@ -18,7 +19,8 @@ import Observation
     func offer(id: String, full: String, previous: String) {
         // Long responses are already coalesced by the transport. Recounting
         // every grapheme and replaying them on each frame can starve input.
-        guard full.utf8.count <= 8192 else {
+        let additional = full.utf8.count - previous.utf8.count
+        guard full.utf8.count <= Self.animationLimit, additional <= 768 else {
             if activeID != nil { finish() }
             return
         }
@@ -38,7 +40,6 @@ import Observation
         }
         let now = ContinuousClock.now
         let delay = seconds(lastArrival.duration(to: now))
-        let additional = full.utf8.count - previous.utf8.count
         if delay > 0.012, delay < 0.65, additional > 0, full.hasPrefix(previous) {
             let suffix = full.utf8.dropFirst(previous.utf8.count)
             let count = String(decoding:suffix, as:UTF8.self).count

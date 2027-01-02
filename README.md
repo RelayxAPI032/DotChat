@@ -68,6 +68,8 @@ Dot 回复隐藏工具详情与文件差异，保留必要审批。新回复优�
 
 ## 启动与发送
 
+- Dot 的最近消息有独立的本机加密缓存。打开时先显示已有内容，实时连接就绪后预取或核对最近 16 条，点「载入更早的消息」可继续查看历史。预取只读取记录，不启动模型。旧版服务端仍会返回最多 50 条，升级至 v1.8.1 后即可使用小页请求。
+- 长消息在聊天页预览开头和结尾。点「查看全文」可阅读或复制原文。生成中打开时会保留当时的内容和阅读位置，想看后续内容可关闭后重新打开。上翻阅读时暂停自动跟随，点向下箭头或发送新消息可回到最新位置。
 - 从后台返回时保留当前页面。划掉应用或 iOS 回收进程后，普通冷启动进入新对话。点击回复通知或使用 Siri 时按目标跳转。可通过侧边栏进入历史、待发送或本机草稿。空白页不建服务器记录，首次发送才提交会话 ID。新对话保留模型和推理强度，默认只读。
 - 已配对设备可直接输入并通过 HTTPS 发送。消息先在本机显示，在加密队列落盘后提交。每个会话一次提交一条，切换会话不影响已有任务。网络故障自动退避重试，也可手动重试或取消。取消待发会把文字和附件放回输入框或另存为草稿。取消无法撤销已完成的服务器操作。
 - 实时连接独立运行。重新连接时通过会话和消息快照补齐遗漏，按消息 ID 与事件序号去重。实时连接不可用时，在前台用 HTTPS 同步。服务端接受后即使手机进入后台也会继续执行，尚未提交的本机队列在应用恢复运行时继续处理。
@@ -94,6 +96,8 @@ npm test
 npm start
 ```
 
-在安装 Xcode 26、XcodeGen 2.49.1 的 Mac 上，从仓库根目录运行 `bash ios/build.sh`。工程由 `ios/project.yml` 生成。GitHub Actions 对 main 和手工构建保存未签名 IPA，推送版本标签后由 Linux 测试和 iOS 构建共同控制发布。可手动启用模拟器截图。
+在安装 Xcode 26、XcodeGen 2.49.1 的 Mac 上，从仓库根目录运行 `bash ios/build.sh`。工程由 `ios/project.yml` 生成。GitHub Actions 对 main 和手工构建保存未签名 IPA。分支构建会在 iOS 26 模拟器运行 HTTPS/WSS 联调，截图可单独手动启用。推送版本标签后由 Linux 测试和 iOS 构建共同控制发布。
 
 通信架构参考 [Orca](https://github.com/stablyai/orca) 和 [Codex App Server 协议](https://developers.openai.com/codex/app-server/)。独立客户端，需自行部署配套服务，不能直接填入 Orca 的配对码。
+
+Dot 的打开流程参考 [Orca Bots 的会话选择](https://github.com/stablyai/orca/blob/0fffa287dc253a6e6637fc87839b7ca15e0399db/mobile/src/bots/chats/use-open-bot-home.ts)和[移动端消息缓存](https://github.com/stablyai/orca/blob/0fffa287dc253a6e6637fc87839b7ca15e0399db/mobile/src/session/native-chat/transcript/persistence/mobile-native-chat-transcript-cache.ts)，分页和滚动跟随参考 [NextChat](https://github.com/ChatGPTNextWeb/NextChat/blob/53df54b4786c724e058f50b964846ec249044848/app/components/chat.tsx)。界面和缓存由 DotChat 在 iPhone 上原生实现。

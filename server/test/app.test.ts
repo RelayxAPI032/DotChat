@@ -45,6 +45,29 @@ async function setup(t:TestContext,provider?:import('../src/push.js').Provider){
  const send={id:randomUUID(),requestId:randomUUID(),text:'示例',projectId:'p',mode:'workspace-write'};
  return {get,post,app,headers,send,runs,turns,project,finish:()=>end()};
 }
+test('Dot opens a small recent window and pages back without dropping or duplicating messages',async t=>{
+ const {turns,get,runs}=await setup(t);
+ const ids=Array.from({length:67},(_,i)=>{
+   const row=message(i%2?'assistant':'user',i===66?'长文📝'.repeat(12000):String(i));
+   turns.db.put('dots',row);
+   return row.id;
+ });
+ const recent=(await get('/messages?id=dots&limit=16')).json();
+ assert.equal(recent.more,true);
+ assert.equal(recent.historyRevision,0);
+ assert.equal(recent.messages.at(-1).text,'长文📝'.repeat(12000));
+ const older=(await get('/messages?id=dots&before='+recent.messages[0].id)).json();
+ assert.equal(older.messages.length,50);
+ assert.equal(older.more,true);
+ const oldest=(await get('/messages?id=dots&limit=1&before='+older.messages[0].id)).json();
+ assert.equal(oldest.more,false);
+ assert.deepEqual([...oldest.messages,...older.messages,...recent.messages].map(m=>m.id),ids);
+ assert.equal(recent.seq,older.seq);
+ assert.equal(runs.length,0);
+ for(const limit of ['-1','0','1.5','51','bad','16&limit=4']){
+   assert.equal((await get('/messages?id=dots&limit='+limit)).statusCode,400);
+ }
+});
 test('reply branch uses only the chosen text prefix, not later replies or the original writable thread',async t=>{
  const {get,post,send,turns,runs,finish}=await setup(t);
  assert.equal((await post('/send',send)).statusCode,200);

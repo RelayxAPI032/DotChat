@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../dist/src/app.js';
+import { message } from '../dist/src/database.js';
 
 const dir = process.argv[2];
 const workspace = join(dir,'workspace');
@@ -16,6 +17,7 @@ mkdirSync(workspace);
 writeFileSync(join(workspace,'demo.txt'),'sample');
 let resolveApproval;
 let steered = false;
+const resumeDot = Promise.withResolvers();
 const engine = {
   async title({model}) {
     if (!['codex-review', 'relay-demo'].includes(model)) throw Error('Wrong title model');
@@ -28,6 +30,17 @@ const engine = {
       emit({type:'diff',text:'不应进入 Dot 气泡'});
       emit({type:'visit',url:'https://example.org/news?sample=hidden'});
       emit({type:'delta',text:'已查阅活动页面。'});
+    } else if (input.prompt === '模拟长回复') {
+      const section = '**实时进度** 👨‍👩‍👦 持续更新中文内容\n\n|项目|结果|\n|---|---|\n|键盘输入|正常|\n\n';
+      for (let i = 0; i < 16; i++) {
+        emit({type:'delta',text:section.repeat(6)});
+        await delay(60);
+      }
+      // Keep this turn open until the simulator types into the live composer.
+      await resumeDot.promise;
+      emit({type:'delta',text:'**长回复结束**'});
+    } else if (input.prompt === '长回复后追问') {
+      emit({type:'delta',text:'已收到追问。'});
     } else if (input.prompt === '整段推送') {
       if(input.model!=='relay-demo'||input.effort!=='persistent')throw Error('Model or effort mismatch');
       emit({type:'delta',text:'收到。即使整段到达，也要逐字显示。👨‍👩‍👦 让我们检查输入、输出、换行和回复工具栏。\n\n**检查完成**'});
@@ -51,11 +64,18 @@ const engine = {
   async apps(){return [{id:'sample',name:'测试插件',description:'供模拟器验证',isAccessible:true,isEnabled:true}]},
   async models(){return [{id:'local',efforts:['high'],isDefault:true},{id:'relay-demo',efforts:['high','persistent']}]},
   async history(){return []},async read(){return []},
-  async interrupt(){},async steer(id,text){steered=text==='补充'},
+  async interrupt(){},
+  async steer(id,text){
+    if (text === '继续输出') resumeDot.resolve();
+    else steered=text==='补充';
+  },
   async approve(id,key,allow){if(allow && key==='confirm')resolveApproval()},
   close(){}
 };
-const {app,auth}=await createApp(join(dir,'data'),engine,[{name:'测试项目',id:'demo',root:workspace,writable:true}]);
+const {app,auth,turns}=await createApp(join(dir,'data'),engine,[{name:'测试项目',id:'demo',root:workspace,writable:true}]);
+for (let i = 0; i < 24; i++) {
+  turns.db.put('dots', message(i % 2 ? 'assistant' : 'user', '历史消息' + i));
+}
 await app.listen({host:'127.0.0.1',port:0});
 const service=app.server.address().port;
 const credentials = {cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem'))};

@@ -105,8 +105,8 @@ jobs:
         with:
           name: DotChat-offline-page
           path: ${{ runner.temp }}/browser-fixture
-      - name: Launch DotChat on iPhone simulator
-        if: inputs.screenshots
+      - name: Build and install DotChat on iOS 26 simulator
+        if: github.ref_type == 'branch' || inputs.screenshots
         working-directory: ios
         run: |
           set -euo pipefail
@@ -130,9 +130,15 @@ jobs:
             -configuration Debug -sdk iphonesimulator -destination "id=$device" \
             -derivedDataPath build/Simulator build
           app="build/Simulator/Build/Products/Debug-iphonesimulator/DotChat.app"
-          bundle="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
+      - name: Capture optional simulator screenshots
+        if: inputs.screenshots
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          device="$DOTCHAT_SIMULATOR"
+          bundle="io.dotchat.mobile"
           mkdir -p build/Screenshots
           documents="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents"
           mkdir -p "$documents"
@@ -198,12 +204,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Set up Node for Simulator integration
-        if: inputs.screenshots
+        if: github.ref_type == 'branch' || inputs.screenshots
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
       - name: Test pairing and session recovery over HTTPS and WSS
-        if: inputs.screenshots
+        if: github.ref_type == 'branch' || inputs.screenshots
         working-directory: ios
         run: |
           bash smoke.sh "$DOTCHAT_SIMULATOR" io.dotchat.mobile

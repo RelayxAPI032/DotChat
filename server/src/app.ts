@@ -118,16 +118,18 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   });
   app.get('/search',async req=>db.list(z.object({q:z.string().max(150)}).parse(req.query).q));
   app.get('/messages',async req=>{
-    const {id,before}=z.object({id:idSchema,before:z.string().optional()}).parse(req.query);
+    const {id,before,limit}=z.object({
+      id:idSchema,before:z.string().optional(),limit:z.coerce.number().int().min(1).max(50).default(50)
+    }).parse(req.query);
     turns.active.get(id)?.flush();
-    const page=db.page(id,before);
+    const page=db.page(id,before,limit);
     if(id==='dots') {
-      const references=turns.browser.history.references();
+      const references=page.messages.some(row=>row.browser) ? turns.browser.history.references() : undefined;
       for(const row of page.messages){
         row.tools=[];
         row.diff='';
         row.usage='';
-        if(row.browser)row.browser=references.get(row.id);
+        if(row.browser)row.browser=references?.get(row.id);
       }
     }
     return {...page,seq,historyRevision:id==='dots' ? db.get(id)?.historyRevision??0 : undefined};

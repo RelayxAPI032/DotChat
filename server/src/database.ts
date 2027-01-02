@@ -137,9 +137,9 @@ export class Database {
       .all(id,last??null,id,last??null);
     return rows.reverse().map(row=>JSON.parse(String(row.content)) as Message);
   }
-  page(id:string,before?:string) {
-    const rows=this.db.prepare('SELECT content FROM messages WHERE chat=? AND seq < COALESCE((SELECT seq FROM messages WHERE chat=? AND id=?),9223372036854775807) ORDER BY seq DESC LIMIT 51').all(id,id,before??'');
-    return {messages:rows.slice(0,50).reverse().map(row=>JSON.parse(String(row.content)) as Message),more:rows.length>50};
+  page(id:string,before?:string,limit=50) {
+    const rows=this.db.prepare('SELECT content FROM messages WHERE chat=? AND seq < COALESCE((SELECT seq FROM messages WHERE chat=? AND id=?),9223372036854775807) ORDER BY seq DESC LIMIT ?').all(id,id,before??'',limit+1);
+    return {messages:rows.slice(0,limit).reverse().map(row=>JSON.parse(String(row.content)) as Message),more:rows.length>limit};
   }
   close(){ this.db.close(); }
 }

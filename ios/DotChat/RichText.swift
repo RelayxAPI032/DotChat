@@ -8,7 +8,119 @@ private extension View {
     }
 }
 
-/// Keep the most recent parsed prefix visible while the next one is prepared.
+/// Keep the same inline budget while receiving, reopening and finishing a turn.
+/// A short list of many lines can be as tall as a long paragraph.
+struct LongMessagePreview: View {
+    let text: String
+
+    fileprivate static func isLong(_ text: String) -> Bool {
+        let bytes = text.utf8.count
+        guard bytes >= 48 else { return false }
+        guard bytes <= 6144 else { return true }
+        var characters = 0, breaks = 0
+        for character in text {
+            characters += 1
+            if character.isNewline { breaks += 1 }
+            if characters > 2048 || breaks >= 48 { return true }
+        }
+        return false
+    }
+
+    var body: some View {
+        if Self.isLong(text) {
+            MessageExcerpt(text: text, markdown: false, streaming: false)
+        } else {
+            Text(verbatim: text)
+        }
+    }
+}
+
+private struct MessageExcerpt: View {
+    let text: String
+    let markdown: Bool
+    let streaming: Bool
+    @State private var opened: Snapshot?
+
+    // Hold the reader still while the live message keeps growing underneath.
+    private struct Snapshot: Identifiable {
+        let id = UUID()
+        let text: String
+        let streaming: Bool
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: String(text.prefix(480))).lineLimit(16)
+            // Cut dense logs from the beginning of the tail, even when the
+            // text system truncates a multiline paragraph at its last line.
+            let tail = text.suffix(192).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                .suffix(8).joined(separator: "\n")
+            Text(verbatim: "…" + tail)
+                .lineLimit(10).truncationMode(.head)
+            Button {
+                opened = Snapshot(text: text, streaming: streaming)
+            } label: {
+                Label("查看全文", systemImage: "doc.text")
+                    .font(.callout.weight(.semibold))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .sheet(item: $opened) { snapshot in
+            MessageReader(text: snapshot.text, markdown: markdown, streaming: snapshot.streaming)
+        }
+    }
+}
+
+private struct MessageReader: View {
+    let text: String
+    let markdown: Bool
+    let streaming: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var source = false
+    @State private var blocks: [ReplyBlock]?
+    private var canFormat: Bool { markdown && text.utf8.count <= 65536 }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !canFormat || source || blocks?.isEmpty == true {
+                    SelectableReply(text: text)
+                } else if let blocks {
+                    ScrollView {
+                        ReplyBlocks(values: blocks, lazyLayout: true)
+                            .padding(.vertical)
+                            .textSelection(.enabled)
+                            .lineSpacing(3)
+                    }
+                } else {
+                    ProgressView("正在排版")
+                }
+            }
+            .padding(.horizontal, 14)
+            .navigationTitle(streaming ? "打开时的回复" : "完整消息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if canFormat && blocks?.isEmpty != true {
+                        Button(source ? "排版" : "原文") { source.toggle() }
+                    }
+                    TranscriptCopy(text: text, label: "复制全文")
+                }
+            }
+            .task {
+                guard canFormat, blocks == nil else { return }
+                let result = await ReplyMarkdown.document(text)
+                if !Task.isCancelled { blocks = result }
+            }
+        }
+    }
+}
+
 struct RichText: View {
     let text: String
     var streaming = false
@@ -16,69 +128,53 @@ struct RichText: View {
     var dotCards = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var reply: ParsedReply?
-    @State private var showingFullText = false
-    @ScaledMetric(relativeTo: .body) private var indent: CGFloat = 14
 
-    @ViewBuilder var body: some View {
-        if text.utf8.count > 65536 {
-            // A very long log can generate thousands of views. Bound the
-            // inline layout and keep the full selectable text available.
-            VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: String(text.prefix(1800))).lineLimit(24).selectableOutsideDot(dotCards)
-                Button("查看全文", systemImage: "doc.text") { showingFullText = true }
-                    .buttonStyle(.glass)
-            }
-            .sheet(isPresented: $showingFullText) {
-                NavigationStack {
-                    SelectableReply(text: text)
-                        .padding(.horizontal, 14)
-                        .navigationTitle("完整回复")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar { Button("完成") { showingFullText = false } }
-                }
-            }
-        } else if streaming && text.utf8.count > 8192 {
-            Text(verbatim: text).selectableOutsideDot(dotCards).lineSpacing(3)
-        } else {
-            formatted
-        }
-    }
-
-    private var formatted: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let reply, text.hasPrefix(reply.source) {
-                if dotCards {
-                    let groups = reply.cards
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(groups.indices, id: \.self) { index in
-                            let group = groups[index]
-                            card(table: group.isTable) { blocks(group.blocks) }
-                        }
-                    }
-                } else { blocks(reply.blocks) }
-            } else if dotCards {
-                card(table: false) { Text(verbatim: text) }
-            } else { Text(verbatim: text) }
+            if LongMessagePreview.isLong(text) {
+                bubble { MessageExcerpt(text: text, markdown: true, streaming: streaming) }
+            } else if streaming {
+                // A presentation tick must never parse Markdown, highlight code
+                // or lay out a table. Keep the newest lines visible as it grows.
+                bubble { Text(verbatim: text).lineLimit(36).truncationMode(.head) }
+            } else {
+                formatted
+            }
         }
         .font(.body)
         .lineSpacing(3)
         .selectableOutsideDot(dotCards)
         .frame(maxWidth: fillWidth ? .infinity : nil, alignment: .leading)
-        .task(id: text) {
-            guard reply?.source != text else { return }
-            if let result = await ReplyCache.shared.parse(text,cacheResult: !streaming), !Task.isCancelled {
-                reply = result
-            }
+    }
+
+    @ViewBuilder private var formatted: some View {
+        // A warm row should have its final height on the very first layout.
+        let ready = reply?.source == text ? reply : ReplyCache.shared.lookup(text)
+        if let ready {
+            if ready.blocks.isEmpty {
+                bubble { Text(verbatim: text) }
+            } else if dotCards {
+                let groups = ready.cards
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(groups.indices, id: \.self) { index in
+                        let group = groups[index]
+                        card(table: group.isTable) { ReplyBlocks(values: group.blocks) }
+                    }
+                }
+            } else { ReplyBlocks(values: ready.blocks) }
+        } else {
+            bubble { Text(verbatim: text) }
+                .task(id: text) {
+                    if let result = await ReplyCache.shared.parse(text), !Task.isCancelled {
+                        reply = result
+                    }
+                }
         }
     }
 
-    private func blocks(_ values: [ReplyBlock]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(values.indices, id: \.self) { index in
-                content(values[index])
-                    .padding(.top, index == 0 ? 0 : values[index].spacing(after: values[index - 1]))
-            }
-        }
+    @ViewBuilder private func bubble<Content: View>(@ViewBuilder body: () -> Content) -> some View {
+        if dotCards { card(table: false, body: body) }
+        else { body() }
     }
 
     private func card<Content: View>(table: Bool, @ViewBuilder body: () -> Content) -> some View {
@@ -89,6 +185,24 @@ struct RichText: View {
             .background(Color(uiColor: table ? .systemBackground : .secondarySystemBackground), in: shape)
             .overlay { if table { shape.strokeBorder(Color.primary.opacity(0.10)) } }
             .padding(.trailing, table || typeSize.isAccessibilitySize ? 0 : 44)
+    }
+}
+
+private struct ReplyBlocks: View {
+    let values: [ReplyBlock]
+    var lazyLayout = false
+    @ScaledMetric(relativeTo: .body) private var indent: CGFloat = 14
+
+    var body: some View {
+        if lazyLayout { LazyVStack(alignment: .leading, spacing: 0) { rows } }
+        else { VStack(alignment: .leading, spacing: 0) { rows } }
+    }
+
+    private var rows: some View {
+        ForEach(values.indices, id: \.self) { index in
+            content(values[index])
+                .padding(.top, index == 0 ? 0 : values[index].spacing(after: values[index - 1]))
+        }
     }
 
     @ViewBuilder private func content(_ block: ReplyBlock) -> some View {
@@ -252,11 +366,15 @@ private enum ReplyBlock: Sendable {
 private final class ParsedReply: Sendable {
     let source: String
     let blocks: [ReplyBlock]
+    let cards: [Card]
     struct Card: Sendable {
         let isTable: Bool
         var blocks: [ReplyBlock]
     }
-    var cards: [Card] {
+
+    init(source: String, blocks: [ReplyBlock]) {
+        self.source = source
+        self.blocks = blocks
         var groups: [Card] = []
         for block in blocks {
             if case .table = block {
@@ -267,33 +385,38 @@ private final class ParsedReply: Sendable {
                 groups.append(Card(isTable: false, blocks: [block]))
             }
         }
-        return groups
-    }
-
-    init(source: String, blocks: [ReplyBlock]) {
-        self.source = source
-        self.blocks = blocks
+        cards = groups
     }
 }
 
-private actor ReplyCache {
+@MainActor private final class ReplyCache {
     static let shared = ReplyCache()
     private let cache = NSCache<NSString, ParsedReply>()
+    private let parser = Parser()
 
     private init() {
         cache.countLimit = 96
         cache.totalCostLimit = 8 * 1024 * 1024
     }
 
-    func parse(_ source: String,cacheResult:Bool) -> ParsedReply? {
-        guard !Task.isCancelled else { return nil }
-        let key = source as NSString
-        if let hit = cache.object(forKey: key) { return hit }
-        let blocks = ReplyMarkdown.parse(source)
-        guard !Task.isCancelled else { return nil }
-        let reply = ParsedReply(source: source, blocks: blocks)
-        if cacheResult { cache.setObject(reply, forKey: key, cost: source.utf8.count * 5 + blocks.count * 256) }
+    func lookup(_ source: String) -> ParsedReply? {
+        cache.object(forKey: source as NSString)
+    }
+
+    func parse(_ source: String) async -> ParsedReply? {
+        if let hit = lookup(source) { return hit }
+        guard let reply = await parser.parse(source), !Task.isCancelled else { return nil }
+        cache.setObject(reply, forKey: source as NSString, cost: source.utf8.count * 5 + reply.blocks.count * 256)
         return reply
+    }
+
+    private actor Parser {
+        func parse(_ source: String) -> ParsedReply? {
+            guard !Task.isCancelled else { return nil }
+            let blocks = ReplyMarkdown.parse(source)
+            guard !Task.isCancelled else { return nil }
+            return ParsedReply(source: source, blocks: blocks)
+        }
     }
 }
 
@@ -303,19 +426,24 @@ private struct ReplySnippet: Sendable {
     let source: String
     let language: String
     let highlighted: AttributedString
+    private static let syntax = try? NSRegularExpression(pattern: #"(//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(\b(?:import|class|struct|func|let|var|return|if|else|for|in|while|async|await|try|throw|case|switch|enum|private|public|guard|def|from|as|const|function|export|new|type|interface|do|catch|break|continue|self|this|true|false|null|nil)\b)|(\b\d+(?:\.\d+)?\b)"#)
 
     init(source: String, language: String) {
         self.source = source
         self.language = language
-        let pattern = #"(//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(\b(?:import|class|struct|func|let|var|return|if|else|for|in|while|async|await|try|throw|case|switch|enum|private|public|guard|def|from|as|const|function|export|new|type|interface|do|catch|break|continue|self|this|true|false|null|nil)\b)|(\b\d+(?:\.\d+)?\b)"#
-        guard source.utf8.count <= 65536, let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard source.utf8.count <= 4096, let regex = Self.syntax else {
+            highlighted = AttributedString(source)
+            return
+        }
+        let matches = regex.matches(in: source, range: NSRange(source.startIndex..., in: source))
+        guard matches.count <= 192, !Task.isCancelled else {
             highlighted = AttributedString(source)
             return
         }
         let colors: [Color] = [.secondary, .indigo, .purple, .blue]
         var result = AttributedString()
         var cursor = source.startIndex
-        for match in regex.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+        for match in matches {
             guard let range = Range(match.range, in: source),
                   let group = (1...4).first(where: { match.range(at: $0).location != NSNotFound }) else { continue }
             result.append(AttributedString(String(source[cursor..<range.lowerBound])))
@@ -330,12 +458,16 @@ private struct ReplySnippet: Sendable {
 }
 
 private enum ReplyMath {
+    private static let math = try? NSRegularExpression(pattern: #"`[^`\n]*`|\\\(([^\n]+?)\\\)|(?<!\\)\$([^\s$\n][^$\n]*?)\$"#)
+
     static func inline(_ value: String) -> String {
-        guard value.contains("$") || value.contains("\\("),
-              let regex = try? NSRegularExpression(pattern: #"`[^`\n]*`|\\\(([^\n]+?)\\\)|(?<!\\)\$([^\s$\n][^$\n]*?)\$"#) else { return value }
+        guard value.contains("$") || value.contains("\\("), let regex = math else { return value }
+        let matches = regex.matches(in: value, range: NSRange(value.startIndex..., in: value))
+        guard matches.count <= 32 else { return value }
         var output = ""
         var cursor = value.startIndex
-        for match in regex.matches(in: value, range: NSRange(value.startIndex..., in: value)) {
+        for match in matches {
+            guard !Task.isCancelled else { return value }
             guard let range = Range(match.range, in: value),
                   let inner = Range(match.range(at: 1), in: value) ?? Range(match.range(at: 2), in: value) else { continue }
             output += String(value[cursor..<range.lowerBound]) + render(String(value[inner]))
@@ -345,6 +477,7 @@ private enum ReplyMath {
     }
 
     static func render(_ value: String) -> String {
+        guard value.contains("\\") || value.contains("^") else { return value }
         var output = value
         let symbols = ["\\pi": "π", "\\alpha": "α", "\\beta": "β", "\\theta": "θ", "\\Delta": "Δ",
                        "\\infty": "∞", "\\sum": "∑", "\\int": "∫", "\\sqrt": "√", "\\times": "×",
@@ -364,21 +497,41 @@ private enum ReplyMath {
 private enum ReplyMarkdown {
     private static let tick: Character = "`"
 
+    // Long documents never queue ahead of short chat rows in ReplyCache.
+    @concurrent static func document(_ text: String) async -> [ReplyBlock] {
+        parse(text)
+    }
+
+    // Empty means to display the original text. The reader is lazy across
+    // blocks, but a single Text, code block or Grid still lays out eagerly.
     static func parse(_ source: String) -> [ReplyBlock] {
-        let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        guard lines.count <= 600 else { return [.paragraph(AttributedString(source))] }
+        guard !Task.isCancelled else { return [] }
+        let parts = source.split(maxSplits: 600, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard parts.count <= 600, parts.allSatisfy({ $0.utf8.count <= 6144 }) else { return [] }
+        let lines = parts.map(String.init)
         var blocks: [ReplyBlock] = []
         var paragraph: [String] = []
         var index = 0
+        var cellsRemaining = 128
+        var oversized = false
+
+        func inlineLines(_ lines: [String]) -> AttributedString {
+            let content = lines.joined(separator: "\n")
+            guard lines.count <= 96, content.utf8.count <= 8192 else {
+                oversized = true
+                return AttributedString()
+            }
+            return inline(content)
+        }
 
         func flush() {
             guard !paragraph.isEmpty else { return }
-            blocks.append(.paragraph(inline(paragraph.joined(separator: "\n"))))
+            blocks.append(.paragraph(inlineLines(paragraph)))
             paragraph.removeAll(keepingCapacity: true)
         }
 
         while index < lines.count {
-            guard !Task.isCancelled else { return [] }
+            guard !Task.isCancelled, !oversized else { return [] }
             let original = lines[index]
             let line = original.trimmingCharacters(in: .whitespaces)
             index += 1
@@ -397,6 +550,7 @@ private enum ReplyMarkdown {
                     index += 1
                 }
                 let code = lines[start..<index].joined(separator: "\n")
+                guard index - start <= 120, code.utf8.count <= 8192 else { return [] }
                 blocks.append(.code(ReplySnippet(source: code, language: String(info ?? ""))))
                 if index < lines.count { index += 1 }
             } else if let heading = heading(line) {
@@ -414,7 +568,7 @@ private enum ReplyMarkdown {
                     quote.append(String(next.dropFirst()).trimmingCharacters(in: .whitespaces))
                     index += 1
                 }
-                blocks.append(.quote(inline(quote.joined(separator: "\n"))))
+                blocks.append(.quote(inlineLines(quote)))
             } else if let (marker, content) = listItem(line) {
                 flush()
                 let padding = original.prefix(while: \.isWhitespace).count
@@ -428,7 +582,7 @@ private enum ReplyMarkdown {
                     item.append(next)
                     index += 1
                 }
-                blocks.append(.item(min(3, padding / 2), marker, inline(item.joined(separator: "\n"))))
+                blocks.append(.item(min(3, padding / 2), marker, inlineLines(item)))
             } else if line.contains("|"), index < lines.count,
                       let columns = tableColumns(lines[index]) {
                 let header = cells(line)
@@ -438,11 +592,16 @@ private enum ReplyMarkdown {
                 }
                 flush()
                 index += 1
+                cellsRemaining -= columns.count
+                guard cellsRemaining >= 0 else { return [] }
+                var tableBytes = line.utf8.count
                 var rows = [header.map(inline)]
                 while index < lines.count, lines[index].contains("|"), !Task.isCancelled {
-                    guard rows.count * columns.count < 512 else { return [.paragraph(AttributedString(source))] }
                     var row = cells(lines[index])
                     guard !row.isEmpty, row.count <= columns.count else { break }
+                    cellsRemaining -= columns.count
+                    tableBytes += lines[index].utf8.count
+                    guard cellsRemaining >= 0, tableBytes <= 12288 else { return [] }
                     row.append(contentsOf: repeatElement("", count: columns.count - row.count))
                     rows.append(row.map(inline))
                     index += 1
@@ -456,6 +615,7 @@ private enum ReplyMarkdown {
                         let next = lines[index].trimmingCharacters(in: .whitespaces)
                         if next.isEmpty { break }
                         formula += (formula.isEmpty ? "" : "\n") + next
+                        guard formula.utf8.count <= 6144 else { return [] }
                         index += 1
                         if next.hasSuffix(end) { break }
                     }
@@ -471,7 +631,7 @@ private enum ReplyMarkdown {
             }
         }
         flush()
-        return blocks
+        return oversized || Task.isCancelled ? [] : blocks
     }
 
     private static func heading(_ value: String) -> ReplyBlock? {
@@ -550,13 +710,14 @@ private enum ReplyMarkdown {
     }
 
     private static func inline(_ source: String) -> AttributedString {
-        guard !source.isEmpty else { return AttributedString() }
+        guard !source.isEmpty, !Task.isCancelled else { return AttributedString() }
         let formatted = ReplyMath.inline(source)
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        guard var value = try? AttributedString(markdown: formatted, options: options) else {
+        guard var value = try? AttributedString(markdown: formatted, options: options),
+              value.runs.count <= 256 else {
             return AttributedString(source)
         }
         for run in value.runs {

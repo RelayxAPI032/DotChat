@@ -6,7 +6,7 @@ struct Transcript: View {
     @Binding var systemInteraction: Bool
     @State private var speech = ReadAloud()
     var body: some View {
-        MessageHistory(store: store, systemInteraction: $systemInteraction)
+        MessageHistory(store: store, chatID: store.current.id, systemInteraction: $systemInteraction)
             .id(store.current.id)
             .environment(speech)
             .onChange(of:store.current.id) { speech.stop() }
@@ -16,6 +16,9 @@ struct Transcript: View {
 
 private struct MessageHistory: View {
     let store: Store
+    let chatID: String
+    private static let endID = "transcript-end"
+    private var dot: Bool { chatID == "dots" }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var systemInteraction: Bool
     @State private var gallery: PhotoSelection?
@@ -24,11 +27,11 @@ private struct MessageHistory: View {
     @State private var nearBottom = true
     @State private var pastEnd = false
     @State private var scrolling = false
-    @State private var viewportHeight: CGFloat = 0
+    @State private var emptyViewport = false
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment:.leading,spacing:store.current.id == "dots" ? 10 : 21) {
+            LazyVStack(alignment:.leading,spacing:dot ? 10 : 21) {
                 if store.more {
                     Button("载入更早的消息") {
                         browsingHistory = true
@@ -40,10 +43,15 @@ private struct MessageHistory: View {
                 if let failure = store.deliveryFailure {
                     DeliveryIssue(store:store, reason:failure)
                         .padding(.horizontal,17)
-                } else if store.current.busy && store.messages.last?.role != "assistant" {
-                    ReplyProgress(dot:store.current.id == "dots")
+                } else if store.current.busy && store.lastMessageRole != "assistant" {
+                    ReplyProgress(dot:dot)
                         .frame(maxWidth:.infinity,alignment:.leading)
                         .padding(.horizontal,17)
+                }
+                if dot {
+                    // A real target after the progress indicator stays stable as
+                    // the last bubble changes height or turns into a rich reply.
+                    Color.clear.frame(height: 1).id(Self.endID).accessibilityHidden(true)
                 }
             }
             .scrollTargetLayout()
@@ -55,9 +63,9 @@ private struct MessageHistory: View {
             ImageLightbox(store: store, selection: selection)
         }
         .contentMargins(.top, 14, for: .scrollContent)
-        .task { if store.current.id == "dots" { await store.refreshLegacyDotZone() } }
+        .task { if dot { await store.refreshLegacyDotZone() } }
         .scrollEdgeEffectStyle(.soft, for: .top)
-        .contentMargins(.bottom, store.current.id == "dots" ? 20 : 12, for: .scrollContent)
+        .contentMargins(.bottom, dot ? 9 : 12, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize,axes:.vertical)
         .defaultScrollAnchor(.bottom,for:.initialOffset)
@@ -66,12 +74,19 @@ private struct MessageHistory: View {
         // while the keyboard or an interactive drag is changing the viewport.
         .defaultScrollAnchor(browsingHistory ? .top : .bottom, for: .sizeChanges)
         .scrollPosition($position)
+        .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { ids in
+            guard dot, store.current.id == chatID else { return }
+            let empty = !ids.contains { $0 != Self.endID }
+            if empty != emptyViewport { emptyViewport = empty }
+            #if DEBUG && targetEnvironment(simulator)
+            store.simulatorVisibleRows = Set(ids)
+            #endif
+        }
         .onScrollGeometryChange(for: HistoryEdge.self) { g in
             HistoryEdge(g)
         } action: { _, edge in
             if nearBottom != edge.near { nearBottom = edge.near }
             if pastEnd != edge.pastEnd { pastEnd = edge.pastEnd }
-            if store.current.id == "dots", viewportHeight != edge.height { viewportHeight = edge.height }
         }
         .onScrollPhaseChange { old, phase, context in
             scrolling = phase != .idle
@@ -81,21 +96,25 @@ private struct MessageHistory: View {
             let gap = g.contentSize.height + g.contentInsets.bottom - g.contentOffset.y - g.containerSize.height
             browsingHistory = gap > 16
         }
-        .task(id: correctionHeight) {
-            // Lazy row estimates can leave recent messages below the keyboard
-            // or move the end above the viewport. Recheck after layout settles.
-            guard let height = correctionHeight else { return }
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-            guard !Task.isCancelled, correctionHeight == height, !store.messages.isEmpty else { return }
-            browsingHistory = false
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { position.scrollTo(edge: .bottom) }
+        .task(id: correctionID) {
+            // Allow keyboard and lazy layout changes to settle. A valid reading
+            // position above the bottom wins over incoming text.
+            guard let id = correctionID else { return }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard !Task.isCancelled, correctionID == id, store.current.id == chatID else { return }
+            pinLatest()
         }
-        .onChange(of:store.messages.last?.id) {
-            if store.messages.last?.role == "user" || store.generatingImage {
-                browsingHistory = false
-                if !nearBottom { goToLatest() }
+        .onChange(of: store.submission) {
+            // A fast response can replace the outgoing row as the last ID in
+            // this same frame. Follow the local send even in that case.
+            pinLatest()
+        }
+        .onChange(of: store.messages.last?.id) { _, id in
+            if dot, id != nil, !scrolling, !browsingHistory { pinLatest() }
+        }
+        .overlay {
+            if store.lastMessageRole == nil, store.loading, !store.current.busy {
+                ProgressView("正在载入消息").font(.subheadline).foregroundStyle(.secondary)
             }
         }
         .overlay(alignment:.bottom) {
@@ -107,16 +126,14 @@ private struct MessageHistory: View {
         }
     }
 
-    private var correctionHeight: CGFloat? {
-        guard store.current.id == "dots", viewportHeight > 0, !scrolling,
-              pastEnd || (!browsingHistory && !nearBottom) else { return nil }
-        return viewportHeight
+    private var correctionID: String? {
+        guard dot, !scrolling, pastEnd || emptyViewport || (!browsingHistory && !nearBottom) else { return nil }
+        return store.messages.last?.id
     }
 
     private struct HistoryEdge: Equatable {
         let near: Bool
         let pastEnd: Bool
-        let height: CGFloat
 
         init(_ geometry: ScrollGeometry) {
             let top = -geometry.contentInsets.top
@@ -124,7 +141,6 @@ private struct MessageHistory: View {
             let distance = end - geometry.contentOffset.y
             near = distance <= 16
             pastEnd = geometry.containerSize.height > 0 && distance < -8
-            height = geometry.containerSize.height.rounded()
         }
     }
 
@@ -143,6 +159,7 @@ private struct MessageHistory: View {
                 gallery = selection
                 systemInteraction = true
             }
+            .equatable()
             .frame(maxWidth:.infinity,alignment:.topLeading)
             .padding(.horizontal,17)
             .id(message.id)
@@ -163,9 +180,22 @@ private struct MessageHistory: View {
         return .asymmetric(insertion: offset.combined(with: .opacity), removal: .identity)
     }
 
+    private func pinLatest() {
+        guard store.current.id == chatID else { return }
+        browsingHistory = false
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { scrollToEnd() }
+    }
+
+    private func scrollToEnd() {
+        if dot { position.scrollTo(id: Self.endID, anchor: .bottom) }
+        else { position.scrollTo(edge: .bottom) }
+    }
+
     private func goToLatest() {
         browsingHistory = false
-        withAnimation(reduceMotion ? nil : .smooth(duration:0.25)) { position.scrollTo(edge:.bottom) }
+        withAnimation(reduceMotion ? nil : .smooth(duration:0.25)) { scrollToEnd() }
     }
 }
 
@@ -268,7 +298,7 @@ private struct DotTimeLabel: View {
     }
 }
 
-private struct TranscriptRow: View {
+private struct TranscriptRow: View, Equatable {
     let store: Store
     let message: Message
     let previousTime: Int64?
@@ -276,6 +306,12 @@ private struct TranscriptRow: View {
     let followedByImage: Bool
     let isLast: Bool
     let onOpenPhoto: (PhotoSelection) -> Void
+    // The photo action writes to the same gallery state for this chat's lifetime.
+    // Only the changed row and its immediate neighbours need a new body.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.store === rhs.store && lhs.isLast == rhs.isLast && lhs.previousTime == rhs.previousTime &&
+            lhs.followedByImage == rhs.followedByImage && lhs.message == rhs.message && lhs.request == rhs.request
+    }
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
@@ -289,7 +325,7 @@ private struct TranscriptRow: View {
     private var dot: Bool { store.current.id == "dots" }
     private var streaming: Bool { isLast && store.presentingReply && store.deliveryFailure == nil }
     private var visibleText: String {
-        store.flow.activeID == message.id ? store.flow.visible : message.text
+        isLast && store.flow.activeID == message.id ? store.flow.visible : message.text
     }
 
     private var clock: DotClock { DotClock(zone: store.dotTimeZone) }
@@ -396,7 +432,7 @@ private struct TranscriptRow: View {
                 .font(.subheadline.weight(.medium))
             }
             if !text.isEmpty {
-                Text(verbatim: text)
+                LongMessagePreview(text: text)
                     .lineSpacing(2)
             }
         }

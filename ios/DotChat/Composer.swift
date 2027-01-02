@@ -210,7 +210,7 @@ struct Composer: View {
 
     private var canSteer: Bool {
         !store.imageMode && !store.generatingImage && store.draftAttachments.isEmpty &&
-        dictation.phase == .idle && store.current.status == "running" && store.messages.last?.role == "assistant" &&
+        dictation.phase == .idle && store.current.status == "running" && store.lastMessageRole == "assistant" &&
         store.deliveryFailure == nil && store.draftStatus.hasText && !store.draftStatus.hasImagePrefix
     }
 

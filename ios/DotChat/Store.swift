@@ -33,6 +33,9 @@ private struct Recent: Codable, Sendable {
 private actor LocalHistory {
     private let key: SymmetricKey
     private let url: URL
+    private var dotURL: URL { url.appendingPathExtension("dots") }
+    private var lastDotPage: Page?
+    private var dotRevision = 0
     private var cleared = false
     init(api: API) {
         let token = api.url.absoluteString + "\n" + api.token
@@ -40,17 +43,45 @@ private actor LocalHistory {
         key = SymmetricKey(data: SHA256.hash(data: Data(("DotChat cache v1:" + token).utf8)))
         url = URL.cachesDirectory.appendingPathComponent("recent-" + hash.prefix(8).map { String(format: "%02x", $0) }.joined())
     }
-    func save(_ recent: Recent) {
-        guard !cleared, let bytes = try? JSONEncoder().encode(recent), bytes.count <= 16 * 1024 * 1024,
-              let sealed = try? AES.GCM.seal(bytes, using: key).combined else { return }
-        try? sealed.write(to: url, options: [.atomic, .completeFileProtection])
+    private func write<T: Encodable>(_ value: T, to target: URL) -> Bool {
+        guard !cleared, let bytes = try? JSONEncoder().encode(value), bytes.count <= 16 * 1024 * 1024,
+              let sealed = try? AES.GCM.seal(bytes, using: key).combined else { return false }
+        do {
+            try sealed.write(to: target, options: [.atomic, .completeFileProtection])
+            return true
+        } catch { return false }
     }
-    func restore() -> Recent? {
-        guard let bytes = try? Data(contentsOf: url), let sealed = try? AES.GCM.SealedBox(combined: bytes),
+    private func read<T: Decodable>(_ source: URL) -> T? {
+        guard !cleared, let bytes = try? Data(contentsOf: source), let sealed = try? AES.GCM.SealedBox(combined: bytes),
               let plain = try? AES.GCM.open(sealed, using: key) else { return nil }
-        return try? JSONDecoder().decode(Recent.self, from: plain)
+        return try? JSONDecoder().decode(T.self, from: plain)
     }
-    func clear() { cleared = true; try? FileManager.default.removeItem(at: url) }
+    func save(_ recent: Recent) { _ = write(recent, to: url) }
+    func restore() -> Recent? { read(url) }
+
+    // A launch into a blank ordinary chat must never overwrite Dot's last page.
+    // Compare and encode here, outside the main actor, only when the rows change.
+    func saveDot(_ page: Page?, revision: Int) {
+        guard !cleared, revision > dotRevision else { return }
+        dotRevision = revision
+        if let page {
+            if let old = lastDotPage, old.historyRevision == page.historyRevision,
+               old.more == page.more, old.messages == page.messages { return }
+            if write(page, to: dotURL) { lastDotPage = page; return }
+        }
+        lastDotPage = nil
+        try? FileManager.default.removeItem(at: dotURL)
+    }
+    func restoreDot() -> Page? {
+        if lastDotPage == nil { lastDotPage = read(dotURL) }
+        return lastDotPage
+    }
+    func clear() {
+        cleared = true
+        lastDotPage = nil
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: dotURL)
+    }
 }
 
 private extension DeliveryJournal {
@@ -106,7 +137,8 @@ struct DraftStatus: Equatable, Sendable {
 
     func refreshLegacyDotZone() async {
         struct Zone: Decodable, Sendable { let timezone: String }
-        guard !api.token.isEmpty, chats.first(where: { $0.id == "dots" })?.timezone == nil,
+        guard legacyDotZone == nil, !api.token.isEmpty, current.timezone == nil,
+              chats.first(where: { $0.id == "dots" })?.timezone == nil,
               let profile: Zone = try? await api.get("/dots"), !Task.isCancelled else { return }
         legacyDotZone = TimeZone(identifier: profile.timezone)
     }
@@ -116,7 +148,20 @@ struct DraftStatus: Equatable, Sendable {
         return value.isEmpty ? "Dot" : value
     }
     let imageCache = MessageImageCache()
-    var messages: [Message] = []
+    // The editor and the navigation hierarchy need the last role, never the
+    // changing text of a streamed answer.
+    private(set) var lastMessageRole: String?
+    private(set) var submission = 0
+    var messages: [Message] = [] {
+        didSet {
+            let role = messages.last?.role
+            if role != lastMessageRole { lastMessageRole = role }
+        }
+    }
+    #if DEBUG && targetEnvironment(simulator)
+    @ObservationIgnored var simulatorVisibleRows = Set<String>()
+    var simulatorDotPreview: Page? { recentPages["dots"] }
+    #endif
     var projects: [Project] = []
     var models: [ModelOption] = []
     var fetchingModels = false
@@ -305,7 +350,7 @@ struct DraftStatus: Equatable, Sendable {
     @ObservationIgnored private var cached = false
     @ObservationIgnored private let cache: LocalHistory
     @ObservationIgnored private var generation = 0
-    private var loading = false
+    private(set) var loading = false
     var readyForInput: Bool { !api.token.isEmpty && !current.busy && !generatingImage && delivery.pending[current.id] == nil }
     @ObservationIgnored private var floor = -1
     @ObservationIgnored private var dotPageRevision = 0
@@ -321,28 +366,114 @@ struct DraftStatus: Equatable, Sendable {
     // Keep a bounded set of recent transcripts for instant tab and drawer switches.
     @ObservationIgnored private var recentPages: [String:Page] = [:]
     @ObservationIgnored private var recentOrder: [String] = []
+    private static let dotWindow = 16
+    @ObservationIgnored private var dotWriteRevision = 0
+    @ObservationIgnored private var dotRead: Task<Page, Error>?
+
+    private func cancelDotRead() {
+        dotRead?.cancel()
+        dotRead = nil
+    }
+
+    private func finishPageRead() {
+        loading = false
+        let events = queued
+        queued = []
+        for frame in events { consume(frame) }
+    }
+
+    // A tab switch or an HTTP acceptance may overtake an older history fetch.
+    // Deliver the buffered socket changes before saving the preview. Never let
+    // the superseded snapshot undo a new send, deletion or cleared card.
+    private func supersedeDotRead() {
+        cancelDotRead()
+        guard current.id == "dots", loading else { return }
+        generation += 1
+        hasLivePage = false
+        finishPageRead()
+    }
+
     private func invalidatePageSequences() {
         // A reconnect or missed frame breaks continuity. Keep previews until refreshed.
+        cancelDotRead()
         streamRevision += 1
         hasLivePage = false
+        queued = []
+        recentPages["dots"]?.seq = -1
         for id in recentOrder { recentPages[id]?.seq = -1 }
     }
-    private func rememberPage() {
-        guard !loading, hasLivePage || !messages.isEmpty else { return }
-        let id = current.id
-        let rows = messages.count <= 50 ? messages : Array(messages.suffix(50))
-        recentOrder.removeAll { $0 == id }
-        recentPages[id] = nil
-        var cost = 0
-        for m in rows {
-            cost += m.text.utf8.count + m.diff.utf8.count
+
+    private func recentPage(id: String, rows: [Message], more: Bool, seq: Int) -> Page {
+        let limit = id == "dots" ? Self.dotWindow : 50
+        var keep = 0, cost = 0
+        // Keep the newest rows even if an older message exhausts the budget.
+        for m in rows.suffix(limit).reversed() {
+            cost += m.text.utf8.count + m.diff.utf8.count + (m.proposal?.utf8.count ?? 0)
             cost += m.tools.reduce(0) { $0 + $1.utf8.count }
-            if cost > 2_000_000 { return }
+            if cost > 2_000_000 && keep > 0 { break }
+            keep += 1
         }
-        let live = online && hasLivePage && !current.busy && delivery.pending[id] == nil
-        recentPages[id] = Page(messages:rows,more:more || messages.count > rows.count,seq:live ? floor : -1)
+        return Page(messages: keep == rows.count ? rows : Array(rows.suffix(keep)),
+                    more: more || keep < rows.count, seq: seq,
+                    historyRevision: id == "dots" ? dotPageRevision : nil)
+    }
+
+    private func keepPage(_ page: Page, for id: String) {
+        recentPages[id] = page
+        // The fixed tab has its own slot. Visiting ordinary chats cannot evict it.
+        guard id != "dots" else { return }
+        recentOrder.removeAll { $0 == id }
         recentOrder.append(id)
         while recentOrder.count > 5 { recentPages[recentOrder.removeFirst()] = nil }
+    }
+
+    private func rememberPage() {
+        guard hasLivePage || !messages.isEmpty else { return }
+        let id = current.id
+        let live = online && !loading && hasLivePage && !current.busy && delivery.pending[id] == nil
+        let page = recentPage(id: id, rows: messages, more: more, seq: live ? floor : -1)
+        keepPage(page, for: id)
+        if id == "dots", !loading { persistDot(page) }
+    }
+
+    private func persistDot(_ snapshot: Page?) {
+        guard cached, !discarded, !api.token.isEmpty else { return }
+        var page = snapshot
+        if page != nil {
+            guard delivery.pending["dots"] == nil, imageTurns["dots"] == nil else { return }
+            // A saved cursor is never valid across processes or connections.
+            page?.seq = -1
+        }
+        dotWriteRevision += 1
+        let revision = dotWriteRevision
+        Task { [cache, page] in await cache.saveDot(page, revision: revision) }
+    }
+
+    private func readDotPage() -> Task<Page, Error> {
+        if let dotRead { return dotRead }
+        let query = ["id": "dots", "limit": String(Self.dotWindow)]
+        let read = Task<Page, Error> { [api] in try await api.get("/messages", query: query) }
+        dotRead = read
+        return read
+    }
+
+    // Start a small, read-only fetch after the socket handshake. A tap while
+    // it is in flight joins the same request and takes over applying the page.
+    private func warmDotPage() {
+        guard current.id != "dots", online, running, dotRead == nil,
+              (recentPages["dots"]?.seq ?? -1) < 0,
+              chats.contains(where: { $0.id == "dots" }) else { return }
+        let read = readDotPage()
+        Task { [weak self] in
+            let result = try? await read.value
+            guard let self, self.dotRead == read else { return }
+            self.dotRead = nil
+            guard let result, self.online, self.current.id != "dots", !self.discarded else { return }
+            self.dotPageRevision = result.historyRevision ?? 0
+            let page = self.recentPage(id: "dots", rows: result.messages, more: result.more, seq: result.seq)
+            self.keepPage(page, for: "dots")
+            self.persistDot(page)
+        }
     }
 
     init(api: API) {
@@ -457,26 +588,48 @@ struct DraftStatus: Equatable, Sendable {
         }
     }
 
+    private func restoreDotPreview(_ page: Page) {
+        guard !discarded, dotWriteRevision == 0, recentPages["dots"] == nil,
+              dotPageRevision == 0, !page.messages.isEmpty else { return }
+        // The user may already be looking at the tab. Never replace the first
+        // network result, an optimistic send or a newer local deletion.
+        if current.id == "dots", hasLivePage || !messages.isEmpty { return }
+        dotPageRevision = page.historyRevision ?? 0
+        let preview = recentPage(id: "dots", rows: page.messages, more: page.more, seq: -1)
+        if current.id == "dots" {
+            messages = preview.messages
+            more = preview.more
+        } else {
+            keepPage(preview, for: "dots")
+        }
+    }
+
+    func restoreHistory() async {
+        let dot = await cache.restoreDot()
+        if let dot { restoreDotPreview(dot) }
+        guard let recent = await cache.restore(), !discarded else { return }
+        if stateFloor < 0 && chats.isEmpty {
+            projects = recent.state.projects
+            chats = recent.state.chats
+        }
+        if models.isEmpty { models = recent.models ?? [] }
+        let id = recent.current.id
+        if id == "dots", dot == nil {
+            // Upgrade a v1.8.0 cache stored before Dot had its own file.
+            restoreDotPreview(Page(messages: recent.messages, more: recent.more, seq: -1))
+        } else if id != "dots", id != current.id, !recent.messages.isEmpty,
+                  recentPages[id] == nil, chats.contains(where: { $0.id == id }) {
+            keepPage(Page(messages:recent.messages,more:recent.more,seq:-1), for: id)
+        }
+    }
+
     func start() {
         guard !running, !discarded, !api.token.isEmpty, !revoked else { return }
         running = true
         restoreLocal()
         if !cached {
             cached = true
-            Task {
-                if let recent = await cache.restore(), !discarded {
-                    if stateFloor < 0 && chats.isEmpty {
-                        projects = recent.state.projects
-                        chats = recent.state.chats
-                    }
-                    if models.isEmpty { models = recent.models ?? [] }
-                    let id = recent.current.id
-                    if !recent.messages.isEmpty, recentPages[id] == nil, chats.contains(where: { $0.id == id }) {
-                        recentPages[id] = Page(messages:recent.messages,more:recent.more,seq:-1)
-                        recentOrder.append(id)
-                    }
-                }
-            }
+            Task { await restoreHistory() }
         }
         let watcher = NWPathMonitor()
         watcher.pathUpdateHandler = { [weak self] path in
@@ -600,10 +753,13 @@ struct DraftStatus: Equatable, Sendable {
                             current.id != "dots", imageTurns[current.id] == nil { openFreshChat() }
                     chats = state.chats
                 }
-                if chats.contains(where:{ $0.id == current.id }) || current.busy {
+                if current.id == "dots" || chats.contains(where:{ $0.id == current.id }) || current.busy {
                     try await refresh()
                 }
-                if !Task.isCancelled { persist() }
+                if !Task.isCancelled {
+                    persist()
+                    warmDotPage()
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 if isUnauthorized(error) { invalidateAuthorization(); return }
@@ -641,6 +797,7 @@ struct DraftStatus: Equatable, Sendable {
         flushDeltas()
         flow.finish()
         persist()
+        cancelDotRead()
         modelLoad?.cancel()
         fetchingModels = false
         older?.cancel()
@@ -669,13 +826,18 @@ struct DraftStatus: Equatable, Sendable {
         Task { await journal.clear() }
         recentPages.removeAll()
         recentOrder.removeAll()
+        cancelDotRead()
         Task { await cache.clear() }
     }
     private func persist() {
         guard !api.token.isEmpty, cached, !loading, !discarded, delivery.pending[current.id] == nil,
               imageTurns[current.id] == nil else { return }
+        let dot = current.id == "dots"
+        if dot, hasLivePage || !messages.isEmpty {
+            persistDot(recentPage(id: "dots", rows: messages, more: more, seq: -1))
+        }
         let recent = Recent(models:models, state: Snapshot(projects: projects, chats: chats), current: current,
-                            messages: Array(messages.suffix(50)), more: more || messages.count > 50)
+                            messages: dot ? [] : Array(messages.suffix(50)), more: more || messages.count > 50)
         Task { await cache.save(recent) }
     }
     // The server echoes the effort used for a turn. Keep a plugin override
@@ -704,13 +866,45 @@ struct DraftStatus: Equatable, Sendable {
         current = updated
     }
     func clearBrowserReferences() {
-        recentPages["dots"] = nil
         if current.id == "dots" {
             for index in messages.indices where messages[index].browser != nil {
                 messages[index].browser = nil
             }
+            persist()
+        } else {
+            cancelDotRead()
+            if var page = recentPages["dots"] {
+                for i in page.messages.indices { page.messages[i].browser = nil }
+                page.historyRevision = dotPageRevision
+                page.seq = -1
+                recentPages["dots"] = page
+            }
+            persistDot(recentPages["dots"])
         }
-        persist()
+    }
+
+    private func receiveHiddenDot(_ frame: Frame) {
+        if frame.message != nil || frame.type == "delta" { cancelDotRead() }
+        guard var page = recentPages["dots"], frame.seq > page.seq else { return }
+        if let message = frame.message {
+            if let i = page.messages.lastIndex(where: { $0.id == message.id }) {
+                page.messages[i] = message
+            } else {
+                page.messages.append(message)
+            }
+            let seq = page.seq < 0 ? -1 : frame.seq
+            page = recentPage(id: "dots", rows: page.messages, more: page.more, seq: seq)
+            recentPages["dots"] = page
+            if message.role == "assistant", chats.first(where: { $0.id == "dots" })?.busy == false {
+                persistDot(page)
+            }
+        } else if frame.type == "delta" {
+            // Keep the last complete preview. The next full frame replaces it;
+            // do not rebuild a long string for every token on an invisible tab.
+            recentPages["dots"]?.seq = -1
+        } else if frame.chat?.busy == false {
+            persistDot(page)
+        }
     }
 
     private func consume(_ f: Frame) {
@@ -719,10 +913,8 @@ struct DraftStatus: Equatable, Sendable {
                 if loading { queued.append(f); return }
                 guard f.seq > floor else { return }
                 floor = f.seq
-                if let revision = f.historyRevision, revision == dotPageRevision + 1 {
-                    dotPageRevision = revision
-                }
             }
+            if let revision = f.historyRevision, revision == dotPageRevision + 1 { dotPageRevision = revision }
             clearBrowserReferences()
             return
         }
@@ -735,7 +927,10 @@ struct DraftStatus: Equatable, Sendable {
             removeDotMessage(id, revision: f.historyRevision)
             return
         }
-        if let id = f.chat?.id ?? f.chatId, id != current.id { recentPages[id] = nil }
+        if let id = f.chat?.id ?? f.chatId, id != current.id {
+            if id == "dots" { receiveHiddenDot(f) }
+            else { recentPages[id] = nil }
+        }
         if let c = f.chat {
             guard f.seq > stateFloor else { return }
             stateFloor = f.seq
@@ -793,14 +988,17 @@ struct DraftStatus: Equatable, Sendable {
                 flow.offer(id:m.id, full:m.text, previous:index.map { messages[$0].text } ?? "")
                 if live && (!m.text.isEmpty || m.proposal != nil) { livePromptID = nil }
             }
-            if let index { messages[index] = m }
+            if let index {
+                if messages[index] != m { messages[index] = m }
+            }
             else { messages.append(m) }
             if m.role == "assistant", !current.busy { persist() }
         } else if let text = f.text, let id = f.messageId {
             deltas[id, default: ""] += text
             guard flushTask == nil else { return }
+            let longReply = (messages.last?.text.utf8.count ?? 0) > ReplyFlow.animationLimit
             flushTask = Task {
-                do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(longReply ? 100 : 32)) } catch { return }
                 flushDeltas()
             }
         }
@@ -826,17 +1024,21 @@ struct DraftStatus: Equatable, Sendable {
         older = nil
         generation += 1
         let g = generation
-        queued = []
+        if !loading { queued = [] }
         loading = true
-        defer {
-            if g == generation {
-                loading = false
-                let events = queued
-                queued = []
-                events.forEach { consume($0) }
+        defer { if g == generation { finishPageRead() } }
+        let page: Page
+        if current.id == "dots" {
+            let read = readDotPage()
+            defer { if dotRead == read { dotRead = nil } }
+            do { page = try await read.value }
+            catch {
+                guard !read.isCancelled, g == generation, stream == streamRevision else { return }
+                throw error
             }
+        } else {
+            page = try await api.get("/messages", query: ["id":current.id])
         }
-        let page: Page = try await api.get("/messages", query: ["id":current.id])
         guard g == generation, stream == streamRevision, !Task.isCancelled, !generatingImage else { return }
         let last = messages.last
         floor = page.seq
@@ -854,12 +1056,19 @@ struct DraftStatus: Equatable, Sendable {
         if current.id == "dots" { dotPageRevision = page.historyRevision ?? 0 }
         if !historyChanged, let first = page.messages.first, page.more,
            let index = messages.firstIndex(where:{ $0.id == first.id }) {
-            messages = Array(messages.prefix(index)) + page.messages
-        } else { messages = page.messages }
+            if !messages[index...].elementsEqual(page.messages) {
+                messages.replaceSubrange(index..., with: page.messages)
+            }
+            // A smaller latest page need not undo a previous load to the start.
+            if index == 0 { more = page.more }
+        } else {
+            if messages != page.messages { messages = page.messages }
+            more = page.more
+        }
         for user in page.messages where user.role == "user" { delivered(user.id, in: current.id) }
         mergeImageTurns(serverPage: page)
         overlayPending()
-        more = page.more
+        if current.id == "dots", messages.isEmpty { persistDot(nil) }
     }
     private func overlayPending() {
         guard let item = delivery.pending[current.id] else { return }
@@ -893,6 +1102,10 @@ struct DraftStatus: Equatable, Sendable {
         attachments = item?.attachments ?? []
     }
     private func switchTo(_ c: Chat) {
+        if current.id == "dots", loading { supersedeDotRead() }
+        #if DEBUG && targetEnvironment(simulator)
+        simulatorVisibleRows.removeAll()
+        #endif
         livePromptID = nil
         flushDeltas()
         flow.finish()
@@ -921,6 +1134,7 @@ struct DraftStatus: Equatable, Sendable {
         loading = false
         queued = []
         let cachedPage = recentPages.removeValue(forKey:c.id)
+        if c.id == "dots" { dotPageRevision = cachedPage?.historyRevision ?? 0 }
         recentOrder.removeAll { $0 == c.id }
         let sequence = cachedPage?.seq ?? -1
         hasLivePage = online && sequence >= 0 && !c.busy && delivery.pending[c.id] == nil
@@ -947,6 +1161,7 @@ struct DraftStatus: Equatable, Sendable {
                       model:delivery.model,effort:delivery.effort))
     }
     func select(_ chat: Chat) {
+        if current.id == chat.id, loading || (online && hasLivePage) { return }
         let selectedChat = chats.first(where:{ $0.id == chat.id }) ?? delivery.pending[chat.id]?.chat
             ?? delivery.drafts[chat.id]?.chat ?? chat
         switchTo(selectedChat)
@@ -1019,19 +1234,35 @@ struct DraftStatus: Equatable, Sendable {
         if let row {
             for source in PhotoSource.sent(row, chat: "dots") { imageCache.forget(source) }
         }
-        recentPages["dots"] = nil
-        guard current.id == "dots" else { persist(); return }
+        guard current.id == "dots" else {
+            cancelDotRead()
+            if var page = recentPages["dots"] {
+                Self.removeMessage(id, from: &page.messages)
+                page.historyRevision = dotPageRevision
+                page.seq = -1
+                recentPages["dots"] = page
+            }
+            persistDot(recentPages["dots"])
+            return
+        }
         deltas[id] = nil
         if flow.activeID == id { flow.finish() }
-        if let index = messages.firstIndex(where: { $0.id == id }) {
-            if messages[index].role == "user", index + 1 < messages.count,
-               messages[index + 1].role == "assistant", messages[index + 1].replyTo == nil {
-                messages[index + 1].replyTo = id
-            }
-            messages.remove(at: index)
-            if messages.isEmpty && more { synchronize() }
+        Self.removeMessage(id, from: &messages)
+        if messages.isEmpty {
+            persistDot(nil)
+            if more { synchronize() }
         }
         persist()
+    }
+
+    private static func removeMessage(_ id: String, from rows: inout [Message]) {
+        if let index = rows.firstIndex(where: { $0.id == id }) {
+            if rows[index].role == "user", index + 1 < rows.count,
+               rows[index + 1].role == "assistant", rows[index + 1].replyTo == nil {
+                rows[index + 1].replyTo = id
+            }
+            rows.remove(at: index)
+        }
     }
 
     private func delivered(_ requestID:String, in id:String) {
@@ -1154,6 +1385,7 @@ struct DraftStatus: Equatable, Sendable {
                         draft: draftAttachments, local: true)
         imageTurns[chat.id, default: []].append(turn)
         messages.append(contentsOf: [user, reply])
+        submission &+= 1
         delivery.drafts[chat.id] = nil
         draft = ""
         attachments = []
@@ -1339,6 +1571,7 @@ struct DraftStatus: Equatable, Sendable {
         delivery.drafts[c.id] = nil
         current.status = "running"
         messages.append(item.local)
+        submission &+= 1
         draft = ""
         attachments = []
         if !restored { restoreLocal() }
@@ -1392,6 +1625,7 @@ struct DraftStatus: Equatable, Sendable {
                         header.status = "running"
                         chats.insert(header,at:0)
                     }
+                    if id == "dots" { supersedeDotRead() }
                     synchronize()
                     return
                 } catch {

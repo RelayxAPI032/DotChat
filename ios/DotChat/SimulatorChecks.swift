@@ -110,12 +110,20 @@ import ImageIO
                   clock.startsGroup(midnight + 300_000, after: midnight),
                   clock.label(clock.date(midnight - 1), now: clock.date(midnight)) == "昨天 23:59"
             else { throw APIError("Dot 消息时间分组错误") }
-            stage = "Dots 记忆"
+            stage = "Dot 预取与历史分页"
             guard let dots = test.chats.first(where:{$0.id=="dots"}) else { throw APIError("没有 Dots") }
             let ordinary = test.current
             test.draft = "未发送草稿"
+            try await wait("Dot 预取未完成") { (test.simulatorDotPreview?.seq ?? -1) >= 0 }
             test.select(dots)
-            try await wait { test.readyForInput }
+            guard test.messages.count == 16, test.messages.first?.text == "历史消息8",
+                  test.more, !test.loading else { throw APIError("Dot 首屏没有复用预取结果") }
+            test.loadOlder()
+            try await wait("Dot 历史分页异常") { test.messages.count == 24 && !test.more }
+            guard test.messages.map(\.text) == (0..<24).map({ "历史消息" + String($0) }) else {
+                throw APIError("历史消息顺序错误")
+            }
+            stage = "Dots 记忆"
             test.draft = "记住我喜欢蓝色"
             test.send()
             try await wait { test.messages.last?.proposal != nil }
@@ -152,6 +160,8 @@ import ImageIO
             let _: Ack = try await api.post("/dots/browser/clear", ["confirm": true])
             try await wait { test.messages.last?.id == browserReply.id && test.messages.last?.browser == nil }
             guard test.messages.last?.text == browserReply.text else { throw APIError("清空浏览记录后丢失文字回复") }
+            stage = "Dot 长回复期间输入与完成后追问"
+            let dotFollowUp = try await checkLongDotReply(test)
             stage = "切换会话时立即还原草稿和消息"
             test.select(ordinary)
             guard test.draft == "未发送草稿", test.messages.last?.text == "已确认" else {
@@ -164,9 +174,14 @@ import ImageIO
             try await exerciseEditor(test, prefix: "聊天")
             let chatEditor = editor()
             let saved = test.draft
-            stage = "Dot 中文组词与多行输入"
+            stage = "重新打开 Dot 时立即显示追问"
             test.select(dots)
-            try await wait { test.readyForInput }
+            // Check before yielding to any network refresh.
+            guard test.messages.last == dotFollowUp else { throw APIError("重新打开 Dot 时最新回复未命中缓存") }
+            try await wait("重新打开 Dot 后追问不可见") {
+                test.readyForInput && test.simulatorVisibleRows.contains(dotFollowUp.id)
+            }
+            stage = "Dot 中文组词与多行输入"
             try await exerciseEditor(test, prefix: "Dot")
             guard let chatEditor, editor() === chatEditor, chatEditor.isFirstResponder else {
                 throw APIError("切换到 Dot 时输入框被替换或失去焦点")
@@ -244,6 +259,8 @@ import ImageIO
             else { throw APIError("原图尺寸或缩略图异常") }
             stage = "资料库文档预览与附带原文提问"
             try await checkLibraryQuestion(test, api: api)
+            stage = "Dot 加密缓存恢复与后台删除"
+            try await checkDotCache(test, latest: dotFollowUp)
             stage = "解除配对"
             test.disconnect()
             let _: Ack = try await api.post("/logout",[String:String]())
@@ -251,6 +268,74 @@ import ImageIO
         } catch {
             result = "FAIL \(stage) \(error.localizedDescription)"
         }
+    }
+
+    private static func checkDotCache(_ store: Store, latest: Message) async throws {
+        // A new store with no network worker must recover Dot even though an
+        // ordinary chat was the last active tab. Its cursor must remain stale.
+        let cold = Store(api: store.api)
+        await cold.restoreHistory()
+        guard let page = cold.simulatorDotPreview, page.seq == -1, page.messages.last == latest,
+              page.messages.count == 16, page.more else { throw APIError("Dot 本机缓存不完整") }
+        let other = Store(api: API(url: store.api.url, token: UUID().uuidString))
+        await other.restoreHistory()
+        guard other.simulatorDotPreview == nil else { throw APIError("不同配对设备共享了缓存") }
+        let _: Ack = try await store.api.post("/dots/message/delete", ["messageId": latest.id])
+        try await wait("后台删除丢失缓存或保留了已删除的回复") {
+            store.simulatorDotPreview?.messages.last?.id == latest.replyTo
+        }
+        guard let dots = store.chats.first(where: { $0.id == "dots" }) else { throw APIError("没有 Dot") }
+        store.select(dots)
+        guard store.messages.last?.id == latest.replyTo else { throw APIError("删除后再打开时缓存为空") }
+        try await wait("删除后历史恢复错误") {
+            !store.loading && store.messages.count == 16 && store.messages.last?.id == latest.replyTo &&
+                !store.messages.contains(where: { $0.id == latest.id })
+        }
+    }
+
+    private static func checkLongDotReply(_ store: Store) async throws -> Message {
+        try await wait { store.readyForInput }
+        store.draft = "模拟长回复"
+        store.send()
+        guard let prompt = store.messages.last, prompt.role == "user" else { throw APIError("未发送长回复请求") }
+        let section = "**实时进度** 👨‍👩‍👦 持续更新中文内容\n\n|项目|结果|\n|---|---|\n|键盘输入|正常|\n\n"
+        let partial = String(repeating: section, count: 96)
+        try await wait("长回复未开始") {
+            guard let reply = store.messages.last else { return false }
+            return store.current.busy && reply.replyTo == prompt.id && !reply.text.isEmpty
+        }
+        store.requestedInput += 1
+        try await wait("长回复期间无法使用输入框") { editor()?.isFirstResponder == true && editor()?.text == "" }
+        guard let field = editor() else { throw APIError("找不到输入框") }
+        field.insertText("继续输出")
+        try await wait("长回复期间无法输入") { store.draft == "继续输出" }
+        try await wait("长回复分段内容有缺失或重复") {
+            store.current.busy && store.messages.last?.text == partial
+        }
+        guard store.draft == "继续输出", field.text == store.draft else { throw APIError("长回复期间输入丢失") }
+        store.steer()
+        let full = partial + "**长回复结束**"
+        try await wait("长回复未完整结束或输入框未恢复") {
+            !store.steering && !store.presentingReply && store.readyForInput &&
+                store.messages.last?.text == full && field.text.isEmpty && field.isFirstResponder
+        }
+        guard let longReply = store.messages.last else { throw APIError("长回复丢失") }
+        field.insertText("长回复后追问")
+        try await wait("追问未写入草稿") { store.draft == "长回复后追问" }
+        field.resignFirstResponder()
+        let sent = ContinuousClock.now
+        store.send()
+        guard let question = store.messages.last, question.role == "user", question.text == "长回复后追问",
+              store.messages.dropLast().last == longReply else { throw APIError("追问时消息列表异常") }
+        try await wait("追问没有出现在屏幕中") { store.simulatorVisibleRows.contains(question.id) }
+        guard sent.duration(to: .now) < .seconds(3) else { throw APIError("长回复后发送消息长时间无响应") }
+        try await wait("追问回复未显示") {
+            guard let reply = store.messages.last, reply.replyTo == question.id else { return false }
+            return !store.presentingReply && reply.text == "已收到追问。" && store.simulatorVisibleRows.contains(reply.id)
+        }
+        guard let reply = store.messages.last, store.messages.contains(longReply),
+              store.messages.dropLast().last?.id == question.id else { throw APIError("追问后历史消息丢失或错序") }
+        return reply
     }
 
     private static func checkSidebar(_ api: API, chatID: String, image: Data) async throws {
