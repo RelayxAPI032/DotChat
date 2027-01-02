@@ -65,6 +65,9 @@ import ImageIO
             guard test.current.mode == "read-only", test.messages.last?.text == full else { throw APIError("分支不一致") }
             test.newChat()
             test.changeModel("")
+            stage = "普通聊天长回复、工具、差异和追问"
+            let (ordinaryFollowUp, ordinaryDelay) = try await checkLongReply(test)
+            let longChat = test.current
             stage = "流式输出"
             test.newChat(projectId:"demo")
             test.current.mode = "workspace-write"
@@ -161,7 +164,7 @@ import ImageIO
             try await wait { test.messages.last?.id == browserReply.id && test.messages.last?.browser == nil }
             guard test.messages.last?.text == browserReply.text else { throw APIError("清空浏览记录后丢失文字回复") }
             stage = "Dot 长回复期间输入与完成后追问"
-            let (dotFollowUp, sendDelay) = try await checkLongDotReply(test)
+            let (dotFollowUp, sendDelay) = try await checkLongReply(test)
             stage = "切换会话时立即还原草稿和消息"
             test.select(ordinary)
             guard test.draft == "未发送草稿", test.messages.last?.text == "已确认" else {
@@ -267,10 +270,16 @@ import ImageIO
             try await checkLibraryQuestion(test, api: api)
             stage = "Dot 加密缓存恢复与后台删除"
             try await checkDotCache(test, latest: dotFollowUp)
+            stage = "重新打开普通聊天的长回复"
+            test.select(longChat)
+            try await wait("普通聊天历史或最新追问不可见") {
+                test.messages.last == ordinaryFollowUp && test.messages.count == 4 &&
+                    test.messages[1].text.utf8.count > 100_000 && test.simulatorVisibleRows.contains(ordinaryFollowUp.id)
+            }
             stage = "解除配对"
             test.disconnect()
             let _: Ack = try await api.post("/logout",[String:String]())
-            result = "PASS\nDot send to visible question: \(sendDelay)\nDot cache to visible reply: \(reopenDelay)\n"
+            result = "PASS\nChat send to visible question: \(ordinaryDelay)\nDot send to visible question: \(sendDelay)\nDot cache to visible reply: \(reopenDelay)\n"
         } catch {
             result = "FAIL \(stage) \(error.localizedDescription)"
         }
@@ -299,16 +308,18 @@ import ImageIO
         }
     }
 
-    private static func checkLongDotReply(_ store: Store) async throws -> (Message, Duration) {
+    private static func checkLongReply(_ store: Store) async throws -> (Message, Duration) {
+        let dot = store.current.id == "dots"
         try await wait { store.readyForInput }
         store.draft = "模拟长回复"
         store.send()
         guard let prompt = store.messages.last, prompt.role == "user" else { throw APIError("未发送长回复请求") }
         let section = "**实时进度** 👨‍👩‍👦 持续更新中文内容\n\n|项目|结果|\n|---|---|\n|键盘输入|正常|\n\n"
-        let partial = String(repeating: section, count: 96)
+        let partial = String(repeating: section, count: dot ? 96 : 1280)
         try await wait("长回复未开始") {
             guard let reply = store.messages.last else { return false }
-            return store.current.busy && reply.replyTo == prompt.id && !reply.text.isEmpty
+            return store.current.busy && reply.role == "assistant" && !reply.text.isEmpty &&
+                (!dot || reply.replyTo == prompt.id)
         }
         store.requestedInput += 1
         try await wait("长回复期间无法使用输入框") { editor()?.isFirstResponder == true && editor()?.text == "" }
@@ -319,6 +330,12 @@ import ImageIO
             store.current.busy && store.messages.last?.text == partial
         }
         guard store.draft == "继续输出", field.text == store.draft else { throw APIError("长回复期间输入丢失") }
+        if !dot {
+            guard let row = store.messages.last, row.tools.count == 16, row.usage == "16 tokens",
+                  row.diff.hasSuffix("+ 16"), store.flow.activeID == nil else {
+                throw APIError("普通聊天长回复与工具状态不一致")
+            }
+        }
         store.steer()
         let full = partial + "**长回复结束**"
         try await wait("长回复未完整结束或输入框未恢复") {
@@ -337,7 +354,8 @@ import ImageIO
         let delay = sent.duration(to: .now)
         guard delay < .seconds(3) else { throw APIError("长回复后发送消息长时间无响应") }
         try await wait("追问回复未显示") {
-            guard let reply = store.messages.last, reply.replyTo == question.id else { return false }
+            guard let reply = store.messages.last, reply.role == "assistant",
+                  !dot || reply.replyTo == question.id else { return false }
             return !store.presentingReply && reply.text == "已收到追问。" && store.simulatorVisibleRows.contains(reply.id)
         }
         guard let reply = store.messages.last, store.messages.contains(longReply),

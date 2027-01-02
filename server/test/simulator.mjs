@@ -17,7 +17,7 @@ mkdirSync(workspace);
 writeFileSync(join(workspace,'demo.txt'),'sample');
 let resolveApproval;
 let steered = false;
-const resumeDot = Promise.withResolvers();
+const resumeLongReply = new Map();
 const engine = {
   async title({model}) {
     if (!['codex-review', 'relay-demo'].includes(model)) throw Error('Wrong title model');
@@ -32,12 +32,20 @@ const engine = {
       emit({type:'delta',text:'已查阅活动页面。'});
     } else if (input.prompt === '模拟长回复') {
       const section = '**实时进度** 👨‍👩‍👦 持续更新中文内容\n\n|项目|结果|\n|---|---|\n|键盘输入|正常|\n\n';
-      for (let i = 0; i < 16; i++) {
-        emit({type:'delta',text:section.repeat(6)});
+      const resume = Promise.withResolvers();
+      resumeLongReply.set(input.id, resume);
+      for (let i = 1; i <= 16; i++) {
+        if (!input.finalOnly) {
+          emit({type:'tool',text:'读取项目文件\n'.repeat(320)});
+          emit({type:'diff',text:'- 旧内容\n+ 新内容\n'.repeat(4096) + '+ ' + i});
+          emit({type:'usage',text:i+' tokens'});
+        }
+        emit({type:'delta',text:section.repeat(input.finalOnly ? 6 : 80)});
         await delay(60);
       }
       // Keep this turn open until the simulator types into the live composer.
-      await resumeDot.promise;
+      await resume.promise;
+      resumeLongReply.delete(input.id);
       emit({type:'delta',text:'**长回复结束**'});
     } else if (input.prompt === '长回复后追问') {
       emit({type:'delta',text:'已收到追问。'});
@@ -66,7 +74,7 @@ const engine = {
   async history(){return []},async read(){return []},
   async interrupt(){},
   async steer(id,text){
-    if (text === '继续输出') resumeDot.resolve();
+    if (text === '继续输出') resumeLongReply.get(id)?.resolve();
     else steered=text==='补充';
   },
   async approve(id,key,allow){if(allow && key==='confirm')resolveApproval()},

@@ -68,6 +68,52 @@ test('Dot opens a small recent window and pages back without dropping or duplica
    assert.equal((await get('/messages?id=dots&limit='+limit)).statusCode,400);
  }
 });
+test('ordinary long answers coalesce tool bursts but deliver approvals and final text in order',async t=>{
+ const {app,headers,get,post,turns,send}=await setup(t);
+ const socket=await app.injectWS('/events',{headers});
+ t.after(()=>socket.terminate());
+ const chunk='长回复 👨‍👩‍👦\n'.repeat(2400);
+ const frames:{type:string;message?:ReturnType<typeof message>;text?:string;chat?:{status:string}}[]=[];
+ socket.on('message',raw=>{
+   const frame=JSON.parse(raw.toString());
+   if(frame.chatId===send.id)frames.push(frame);
+ });
+ let resume!:()=>void;
+ const gate=new Promise<void>(resolve=>{resume=resolve});
+ turns.engine.run=async(_,emit)=>{
+   emit({type:'delta',text:chunk});
+   for(let i=1;i<=32;i++){
+     emit({type:'tool',text:'工具'+i});
+     emit({type:'usage',text:i+' tokens'});
+     emit({type:'diff',text:'+ '+i});
+     emit({type:'delta',text:String(i)+' '});
+   }
+   emit({type:'approval',id:'ok',text:'接受？'});
+   await gate;
+   emit({type:'delta',text:chunk});
+   emit({type:'tool',text:'完成'});
+ };
+ turns.engine.approve=async()=>resume();
+ turns.engine.close=resume;
+ assert.equal((await post('/send',send)).statusCode,200);
+ await t.waitFor(()=>assert.ok(frames.some(f=>f.message?.approvals.length)));
+ const row=frames.find(f=>f.message?.approvals.length)!.message!;
+ assert.equal(row.tools.length,32);
+ assert.equal(row.usage,'32 tokens');
+ assert.equal(row.diff,'+ 32');
+ const body=chunk+Array.from({length:32},(_,i)=>String(i+1)+' ').join('');
+ assert.equal(row.text,body);
+ assert.deepEqual((await get('/messages?id='+send.id+'&limit=2')).json().messages.at(-1),row);
+ assert.equal((await post('/approve',{id:send.id,approvalId:'ok',allow:true})).statusCode,200);
+ await t.waitFor(()=>assert.ok(frames.some(f=>f.chat?.status==='completed')));
+ const snapshots=frames.filter(f=>f.message?.role==='assistant' && f.message.text);
+ assert.ok(snapshots.length<=3,'a synchronous burst must not retransmit the entire reply per event');
+ const final=snapshots.at(-1)!.message!;
+ assert.equal(final.text,body+chunk);
+ assert.equal(final.tools.at(-1),'完成');
+ assert.deepEqual(final.approvals,[]);
+ assert.deepEqual((await get('/messages?id='+send.id)).json().messages.at(-1),final);
+});
 test('reply branch uses only the chosen text prefix, not later replies or the original writable thread',async t=>{
  const {get,post,send,turns,runs,finish}=await setup(t);
  assert.equal((await post('/send',send)).statusCode,200);

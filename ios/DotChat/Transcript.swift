@@ -22,24 +22,13 @@ private struct MessageHistory: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var systemInteraction: Bool
     @State private var gallery: PhotoSelection?
-    @State private var position: ScrollPosition
+    @State private var position = ScrollPosition(id: MessageHistory.endID, anchor: .bottom)
     @State private var browsingHistory = false
     @State private var nearBottom = true
     @State private var pastEnd = false
     @State private var scrolling = false
     @State private var emptyViewport = false
     @State private var visibleTail: String?
-
-    init(store: Store, chatID: String, systemInteraction: Binding<Bool>) {
-        self.store = store
-        self.chatID = chatID
-        _systemInteraction = systemInteraction
-        // Warm opens already have their last message on the first layout. There
-        // may never be a change of ID to scroll to after the keyboard resizes.
-        _position = State(initialValue: chatID == "dots"
-            ? ScrollPosition(id: Self.endID, anchor: .bottom)
-            : ScrollPosition(idType: String.self))
-    }
 
     var body: some View {
         ScrollView {
@@ -60,11 +49,9 @@ private struct MessageHistory: View {
                         .frame(maxWidth:.infinity,alignment:.leading)
                         .padding(.horizontal,17)
                 }
-                if dot {
-                    // A real target after the progress indicator stays stable as
-                    // the last bubble changes height or turns into a rich reply.
-                    Color.clear.frame(height: 1).id(Self.endID).accessibilityHidden(true)
-                }
+                // A warm open has no change of ID on the first layout. Keep a
+                // real target even when the last bubble is still being formatted.
+                Color.clear.frame(height: 1).id(Self.endID).accessibilityHidden(true)
             }
             .scrollTargetLayout()
             .animation(reduceMotion || !store.generatingImage ? nil : .spring(duration: 0.35, bounce: 0),
@@ -77,7 +64,7 @@ private struct MessageHistory: View {
         .contentMargins(.top, 14, for: .scrollContent)
         .task { if dot { await store.refreshLegacyDotZone() } }
         .scrollEdgeEffectStyle(.soft, for: .top)
-        .contentMargins(.bottom, dot ? 9 : 12, for: .scrollContent)
+        .contentMargins(.bottom, dot ? 9 : 0, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize,axes:.vertical)
         .defaultScrollAnchor(.bottom,for:.initialOffset)
@@ -85,9 +72,9 @@ private struct MessageHistory: View {
         // Preserve the reader's position during resizes. Do not issue a scroll
         // while the keyboard or an interactive drag is changing the viewport.
         .defaultScrollAnchor(browsingHistory ? .top : .bottom, for: .sizeChanges)
-        .scrollPosition($position, anchor: dot ? .bottom : nil)
+        .scrollPosition($position, anchor: .bottom)
         .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { ids in
-            guard dot, store.current.id == chatID else { return }
+            guard store.current.id == chatID else { return }
             let empty = !ids.contains { $0 != Self.endID }
             if empty != emptyViewport { emptyViewport = empty }
         }
@@ -95,7 +82,7 @@ private struct MessageHistory: View {
             HistoryEdge(g)
         } action: { _, edge in
             #if DEBUG && targetEnvironment(simulator)
-            if dot && store.current.id == chatID { store.simulatorViewport = edge.details }
+            if store.current.id == chatID { store.simulatorViewport = edge.details }
             #endif
             if nearBottom != edge.near { nearBottom = edge.near }
             if pastEnd != edge.pastEnd { pastEnd = edge.pastEnd }
@@ -130,7 +117,7 @@ private struct MessageHistory: View {
             pinLatest()
         }
         .onChange(of: store.messages.last?.id) { _, id in
-            if dot, id != nil, !scrolling, !browsingHistory { pinLatest() }
+            if id != nil, !scrolling, !browsingHistory { pinLatest() }
         }
         .overlay {
             if store.lastMessageRole == nil, store.loading, !store.current.busy {
@@ -147,7 +134,7 @@ private struct MessageHistory: View {
     }
 
     private var correctionID: String? {
-        guard dot, !scrolling, let id = store.messages.last?.id else { return nil }
+        guard !scrolling, let id = store.messages.last?.id else { return nil }
         if pastEnd || emptyViewport { return id }
         return !browsingHistory && (!nearBottom || visibleTail != id) ? id : nil
     }
@@ -191,7 +178,7 @@ private struct MessageHistory: View {
             .padding(.horizontal,17)
             .id(message.id)
             .onScrollVisibilityChange(threshold: 0.01) { visible in
-                guard dot, store.current.id == chatID else { return }
+                guard store.current.id == chatID else { return }
                 if store.messages.last?.id == message.id {
                     visibleTail = visible ? message.id : nil
                 }
@@ -226,8 +213,7 @@ private struct MessageHistory: View {
     }
 
     private func scrollToEnd() {
-        if dot { position.scrollTo(id: Self.endID, anchor: .bottom) }
-        else { position.scrollTo(edge: .bottom) }
+        position.scrollTo(id: Self.endID, anchor: .bottom)
     }
 
     private func goToLatest() {
@@ -535,7 +521,7 @@ private struct TranscriptRow: View, Equatable {
 
     private var textReply: some View {
         VStack(alignment:.leading,spacing:5) {
-            if !dot && !message.tools.isEmpty { ToolDetails(tools:message.tools) }
+            if !dot && !message.tools.isEmpty { ToolDetails(tools:message.tools).equatable() }
             if !visibleText.isEmpty {
                 if dot {
                     DotBubbles(text:visibleText, streaming:streaming)
@@ -606,28 +592,63 @@ private struct DotBubbles: View {
     }
 }
 
-private struct ToolDetails: View {
+private struct ToolDetails: View, Equatable {
     let tools: [String]
+    @State private var showingAll = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.tools == rhs.tools }
+
+    private var needsList: Bool {
+        tools.count > 4 || tools.contains { text in
+            text.utf8.count > 1024 || text.split(maxSplits: 12, omittingEmptySubsequences: false,
+                                                whereSeparator: \.isNewline).count > 12
+        }
+    }
+
+    private var label: some View {
+        Label("工具记录（\(tools.count)）", systemImage: "terminal")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.secondary)
+            .frame(minHeight: 30)
+    }
 
     var body: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(tools.indices, id: \.self) { index in
-                    if index > 0 { Divider() }
-                    Text(verbatim: tools[index])
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        if needsList {
+            Button { showingAll = true } label: {
+                HStack {
+                    label
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .sheet(isPresented: $showingAll) {
+                NavigationStack {
+                    List(tools.indices, id: \.self) { index in
+                        LongMessagePreview(text: tools[index])
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    .navigationTitle("工具记录")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("完成") { showingAll = false } }
                 }
             }
-            .padding(.vertical, 8)
-        } label: {
-            Label("工具记录（\(tools.count)）", systemImage: "terminal")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-                .frame(minHeight: 30)
+        } else {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(tools.indices, id: \.self) { index in
+                        if index > 0 { Divider() }
+                        Text(verbatim: tools[index])
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.vertical, 8)
+            } label: { label }
+            .tint(.secondary)
         }
-        .tint(.secondary)
     }
 }
 
@@ -690,8 +711,28 @@ private struct DiffSheet: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let lines = diff.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         NavigationStack {
+            content
+                .navigationTitle("文件更改")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭", systemImage: "xmark") { dismiss() }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        TranscriptCopy(text: diff, label: "复制全部更改")
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        let lines = diff.utf8.count <= 65536
+            ? diff.split(maxSplits: 1200, omittingEmptySubsequences: false, whereSeparator: \.isNewline) : []
+        if lines.isEmpty || lines.count > 1200 || lines.contains(where: { $0.utf8.count > 4096 }) {
+            SelectableReply(text: diff)
+                .padding(.horizontal, 14)
+        } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(lines.indices, id: \.self) { index in
@@ -707,16 +748,6 @@ private struct DiffSheet: View {
                 .font(.system(.footnote, design: .monospaced))
                 .textSelection(.enabled)
                 .padding(.vertical, 10)
-            }
-            .navigationTitle("文件更改")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭", systemImage: "xmark") { dismiss() }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    TranscriptCopy(text: diff, label: "复制全部更改")
-                }
             }
         }
     }

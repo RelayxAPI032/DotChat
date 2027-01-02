@@ -74,7 +74,7 @@ export function fail(statusCode:number, reason:string):never {
   throw Object.assign(Error(reason),{statusCode});
 }
 type Active = {
-  c:Chat; m:Message; runId:string; completion?:Promise<void|TaskOutcome>; flush:()=>void;
+  c:Chat; m:Message; runId:string; completion?:Promise<void|TaskOutcome>; flush:(beforeSnapshot?:boolean)=>void;
   browser?:AbortController; decide?:(allow:boolean)=>void;
 };
 type Acceptance = {completion?:Promise<void|TaskOutcome>;assistantId?:string};
@@ -374,7 +374,7 @@ export class Turns {
     this.push({type:'chat',chatId:c.id,chat:c});
   }
   snapshot(a:Active){
-    a.flush();
+    a.flush(true);
     this.db.put(a.c.id,a.m);
     this.push({type:'message',chatId:a.c.id,message:a.m});
   }
@@ -471,6 +471,7 @@ export class Turns {
   async execute(a:Active,input:RunInput,original:string,scheduled:boolean) {
     const {c,m}=a;
     let pending='',timer:NodeJS.Timeout|undefined;
+    let detailsChanged=false;
     const prefix='[[DOT_NAME:';
     // Hold a split prefix (and everything after a marker) until the final snapshot.
     let held='';
@@ -485,19 +486,24 @@ export class Turns {
       pending+=chunk.slice(0,cut);
       held=chunk.slice(cut);
     };
-    a.flush=()=>{
+    a.flush=(beforeSnapshot=false)=>{
       clearTimeout(timer);
       timer=undefined;
-      if(!pending)return;
+      if(!pending&&!detailsChanged)return;
       // Replace the empty placeholder once, so live clients and history
       // agree on when the first visible text arrived.
-      const firstReply=c.id==='dots'&&!m.text;
+      const firstReply=c.id==='dots'&&!m.text&&!!pending;
       if(firstReply)m.created=Date.now();
-      m.text+=pending;
-      this.db.put(c.id,m);
-      if(firstReply)this.push({type:'message',chatId:c.id,message:m});
-      else this.push({type:'delta',chatId:c.id,messageId:m.id,text:pending});
+      const delta=pending,full=firstReply||detailsChanged;
+      m.text+=delta;
       pending='';
+      detailsChanged=false;
+      // An approval or final snapshot will store and send this exact row.
+      // Avoid writing a second copy of long text, tools and diffs.
+      if(beforeSnapshot)return;
+      this.db.put(c.id,m);
+      if(full)this.push({type:'message',chatId:c.id,message:m});
+      else this.push({type:'delta',chatId:c.id,messageId:m.id,text:delta});
     };
     const emit=(e:EngineEvent)=>{
       if(this.active.get(c.id)!==a)return;
@@ -515,7 +521,7 @@ export class Turns {
       if(e.type==='delta'){
         append(e.text);
         if(!m.text) a.flush();
-        else timer??=setTimeout(a.flush,40);
+        else timer??=setTimeout(a.flush,m.text.length+m.diff.length>=8192 ? 100 : 40);
         return;
       }
       if(e.type==='tool') m.tools=[...m.tools.slice(-39),e.text.slice(0,4096)];
@@ -525,12 +531,17 @@ export class Turns {
         m.approvals.push({id:e.id,text:e.text});
         c.status='approval';
         this.header(c);
+        this.snapshot(a);
+        return;
       }
-      this.snapshot(a);
+      // Usage, patch and tool events often arrive in bursts. Publish their
+      // latest consistent state once, including any accumulated text.
+      detailsChanged=true;
+      timer??=setTimeout(a.flush,100);
     };
     try{
       await this.engine.run(input,emit);
-      a.flush();
+      a.flush(true);
       c.status='completed';
       if(c.id==='dots'){
         if(!m.text)m.created=Date.now();
@@ -545,7 +556,7 @@ export class Turns {
         this.dots.record(original,m.text);
       }
     }catch(e){
-      a.flush();
+      a.flush(true);
       if(c.id==='dots'&&!m.text)m.created=Date.now();
       if(c.id==='dots'&&held&&!held.startsWith(prefix))m.text+=held;
       const stopped=e instanceof Error&&e.name==='AbortError';
