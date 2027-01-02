@@ -607,7 +607,7 @@ private struct Home: View {
                     Message(id:"dotReply",role:"assistant",text:"好呀，我们把这周最重要的三件事排在前面。\n\n| 时间 | 计划 | 预计用时 |\n| --- | --- | ---: |\n| 周一上午 | 整理项目资料 | 45 分钟 |\n| 周三下午 | 跟进团队反馈 | 30 分钟 |\n| 周五下午 | 回顾本周进展 | 20 分钟 |\n\n周末先留空，给自己一点休息的时间。",created:now)
                 ]
             }
-            if CommandLine.arguments.contains("-previewBrowser") || CommandLine.arguments.contains("-previewBrowserHistory") {
+            if let screen = SimulatorBrowser.screen {
                 chooseTab(.assistant)
                 let now = Int64(Date.now.timeIntervalSince1970 * 1000)
                 store.messages = [
@@ -615,7 +615,7 @@ private struct Home: View {
                     Message(id:"sample-browser", role:"assistant", text:"今天新增了两场活动，周末的摄影展已经开放预约。", created:now,
                             tools:["模拟器里的工具记录不应展示"], browser:BrowserReference(visitId:"sample-visit", count:2))
                 ]
-                if CommandLine.arguments.contains("-previewBrowserHistory") { panel = .browser }
+                if screen == "BrowserHistory" { panel = .browser }
             }
             if CommandLine.arguments.contains("-previewWaiting") {
                 store.current.status = "running"

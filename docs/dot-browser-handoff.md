@@ -38,7 +38,7 @@
 ## 协调员验收
 
 1. 本地按仓库约定执行精简校验。服务端用例使用临时目录、模拟站点和模拟 Codex，不需要真实网站、登录或下载浏览器。Linux CI 通过 `DOTCHAT_TEST_CHROME` 指定沙箱浏览器，使用[离线网页](../server/test/chromium.test.ts)验证登录状态复用、页面截图、站内跳转、点击成功和防重复。检查默认未启用浏览器时，普通聊天、旧定时任务与设备配对正常。
-2. 按发布流程触发带截图的构建，核对 Linux、Xcode 26 Release arm64、iOS 26 模拟器、HTTPS/WSS 和新增的 Dot 访问记录清理检查。人工审阅 `Browser-light.png`、`Browser-dark.png`、`BrowserHistory-light.png`、`BrowserHistory-dark.png` 和原有 Dots、Tasks、Settings 等截图。样例只使用虚构的活动页与文本，不证明真实 Chromium 能够运行。
+2. 按发布流程触发带截图的构建，核对 Linux、Xcode 26 Release arm64、iOS 26 模拟器、HTTPS/WSS 和新增的 Dot 访问记录清理检查。人工审阅 Browser、BrowserVisit、BrowserHistory 的浅色与深色截图和原有 Dots、Tasks、Settings 等截图。模拟器展示 Linux 沙箱浏览器渲染的虚构公开活动页 JPEG。仅截图验收传递这个公开样例，登录状态不进入构建产物。正式版使用配对接口拉取快照。
 3. 在获准的 Linux 验收环境启用浏览器。先核对无认证的浏览器 API 为 401，再用已配对的 iPhone 打开允许访问的公开页面。确认标题、正文、JPEG、站内链接和分页，断线重连后同一条回复只有一张卡片。删除回复后相关 JPEG 应不可取。
 4. 用允许自动化的测试账号核对扫码、刷新、过期帧、取消、保存、重新登录和移除。检查未开启预览时不返回账号页面截图。打开预览后核对第二次浏览依然遵守设置。检查大字体、增强对比度、减少动态效果、VoiceOver、后台隐私遮挡和 App 内查看原网页。
 5. 选择无付费操作的验收页面，检查一次性审批、拒绝、停止、已领跳过、唯一按钮、重名链接、成功提示、付款提示、验证和登录过期。用短期测试任务核对手机离线时的定时执行、暂停和确认恢复。对于无法核实的结果去网站查看，避免对真实资产反复试点。

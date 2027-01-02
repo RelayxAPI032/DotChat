@@ -90,17 +90,33 @@ struct BrowserPage: Decodable, Sendable {
     let next: String?
 }
 
+#if DEBUG && targetEnvironment(simulator)
+// CI passes only the offline, signed-out Chromium test page. A ready marker
+// belongs to one preview and appearance, never to a real paired session.
+enum SimulatorBrowser {
+    static let screen = ["Browser", "BrowserHistory", "BrowserVisit"].first {
+        CommandLine.arguments.contains("-preview" + $0)
+    }
+    static func mark(_ name: String, scheme: ColorScheme) {
+        guard screen == name else { return }
+        let mode = scheme == .dark ? "dark" : "light"
+        let file = URL.documentsDirectory.appendingPathComponent("ready-\(name)-\(mode).txt")
+        try? "ready".write(to: file, atomically: true, encoding: .utf8)
+    }
+}
+#endif
+
 extension API {
     func browserHistory(messageID: String? = nil, before: String? = nil) async throws -> BrowserPage {
         #if DEBUG && targetEnvironment(simulator)
-        if CommandLine.arguments.contains("-previewBrowser") || CommandLine.arguments.contains("-previewBrowserHistory") {
+        if SimulatorBrowser.screen != nil {
             let now = Int64(Date.now.timeIntervalSince1970 * 1000)
             return BrowserPage(items: [
                 BrowserVisit(id: "sample-visit", messageId: "sample-browser", title: "周末展览与活动",
-                             url: "https://example.org/events", excerpt: "城市摄影展 · 周六 10:00 开放。下午的自然观察工作坊还有少量名额。",
-                             source: "browser", status: "网页有变化", created: now, preview: false),
+                             url: "https://example.org/", excerpt: "城市摄影展 · 周六 10:00 开放。下午的自然观察工作坊还有少量名额。",
+                             source: "browser", status: "网页有变化", created: now, preview: true),
                 BrowserVisit(id: "sample-home", messageId: "sample-browser", title: "本周活动日历",
-                             url: "https://example.org/", excerpt: "本周精选展览与公开课。",
+                             url: "https://example.org/calendar", excerpt: "本周精选展览与公开课。",
                              source: "browser", status: "已打开", created: now - 6000, preview: false)
             ], next: nil)
         }
@@ -109,6 +125,15 @@ extension API {
         query["messageId"] = messageID
         query["before"] = before
         return try await get("/dots/browser/history", query: query)
+    }
+
+    fileprivate func browserPreview(_ visitID: String) async throws -> Data {
+        #if DEBUG && targetEnvironment(simulator)
+        if SimulatorBrowser.screen != nil && visitID == "sample-visit" {
+            return try Data(contentsOf: URL.documentsDirectory.appendingPathComponent("dotchat-public-fixture.jpg"))
+        }
+        #endif
+        return try await raw("/dots/browser/preview", query: ["id": visitID])
     }
 }
 
@@ -119,6 +144,9 @@ private struct SiteImage: View {
     @State private var image: UIImage?
     @State private var error = false
     @State private var retry = 0
+    #if DEBUG && targetEnvironment(simulator)
+    @Environment(\.colorScheme) private var scheme
+    #endif
 
     var body: some View {
         Group {
@@ -130,9 +158,15 @@ private struct SiteImage: View {
                                 .accessibilityHidden(true)
                         }
                         .clipped()
+                        #if DEBUG && targetEnvironment(simulator)
+                        .onAppear { SimulatorBrowser.mark("Browser", scheme: scheme) }
+                        #endif
                 } else {
                     Image(uiImage: image).resizable().scaledToFit()
                         .accessibilityLabel("网页快照，\(visit.title)")
+                        #if DEBUG && targetEnvironment(simulator)
+                        .onAppear { SimulatorBrowser.mark("BrowserVisit", scheme: scheme) }
+                        #endif
                 }
             } else if error {
                 Button("重新载入快照", systemImage: "arrow.clockwise") {
@@ -149,7 +183,7 @@ private struct SiteImage: View {
         .task(id: retry) {
             guard image == nil, !error else { return }
             do {
-                let bytes = try await api.raw("/dots/browser/preview", query: ["id": visit.id])
+                let bytes = try await api.browserPreview(visit.id)
                 guard !Task.isCancelled else { return }
                 guard bytes.count <= 512 * 1024, let value = UIImage(data: bytes) else {
                     throw APIError("无法读取网页快照。")
@@ -229,6 +263,9 @@ struct BrowserReplyCard: View {
                 guard !Task.isCancelled else { return }
                 visit = response.items.first
                 if visit == nil { issue = "这次浏览记录已过期或已清除。" }
+                #if DEBUG && targetEnvironment(simulator)
+                if SimulatorBrowser.screen == "BrowserVisit" { showing = true }
+                #endif
             } catch {
                 if !Task.isCancelled { issue = "暂时无法载入预览，打开后可重试。" }
             }
@@ -448,6 +485,9 @@ struct DotBrowserSheet: View {
 private struct VisitLabel: View {
     let visit: BrowserVisit
     let zone: TimeZone
+    #if DEBUG && targetEnvironment(simulator)
+    @Environment(\.colorScheme) private var scheme
+    #endif
 
     var body: some View {
         let clock = DotClock(zone: zone)
@@ -461,6 +501,9 @@ private struct VisitLabel: View {
             Text(verbatim: visit.status).font(.subheadline)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear { SimulatorBrowser.mark("BrowserHistory", scheme: scheme) }
+        #endif
     }
 }
 

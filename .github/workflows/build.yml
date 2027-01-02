@@ -38,14 +38,25 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Run server tests with sandboxed Chromium and offline pages
+        env:
+          DOTCHAT_TEST_PREVIEW: ${{ inputs.screenshots && 'true' || 'false' }}
         run: |
           set -euo pipefail
           chrome="$(command -v google-chrome)"
           test -x "$chrome"
           DOTCHAT_TEST_CHROME="$chrome" npm test
+      - name: Share the offline public test page with Simulator
+        if: inputs.screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DotChat-offline-page
+          path: ${{ runner.temp }}/dotchat-public-fixture.jpg
+          if-no-files-found: error
+          retention-days: 1
 
   ios:
     name: iPhone IPA
+    needs: server
     if: github.ref_type != 'tag' || !startsWith(github.ref_name, 'server-v')
     runs-on: macos-26
     timeout-minutes: 24
@@ -88,6 +99,12 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+      - name: Download the Chromium test page for the simulator
+        if: inputs.screenshots
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DotChat-offline-page
+          path: ${{ runner.temp }}/browser-fixture
       - name: Launch DotChat on iPhone simulator
         if: inputs.screenshots
         working-directory: ios
@@ -117,6 +134,9 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
           mkdir -p build/Screenshots
+          documents="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents"
+          mkdir -p "$documents"
+          cp "$RUNNER_TEMP/browser-fixture/dotchat-public-fixture.jpg" "$documents/"
           for mode in light dark; do
             xcrun simctl ui "$device" appearance "$mode"
             launch=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" \
@@ -128,9 +148,18 @@ jobs:
             xcrun simctl launch --terminate-running-process "$device" "$bundle" -previewChat -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
             sleep 3
             xcrun simctl io "$device" screenshot "build/Screenshots/chat-$mode.png"
-            for screen in Browser BrowserHistory; do
-              xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
-              sleep 3
+            for screen in Browser BrowserHistory BrowserVisit; do
+              marker="$documents/ready-$screen-$mode.txt"
+              launch=$(xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
+              for attempt in {1..40}; do
+                if [[ -s "$marker" ]]; then break; fi
+                kill -0 "${launch##* }"
+                sleep 0.5
+              done
+              test -s "$marker" || { echo "Waiting for $screen ($mode) timed out"; exit 1; }
+              # Wait for the sheet animation after its content is on screen.
+              sleep 1
+              kill -0 "${launch##* }"
               xcrun simctl io "$device" screenshot "build/Screenshots/$screen-$mode.png"
             done
           done
