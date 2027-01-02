@@ -22,12 +22,24 @@ private struct MessageHistory: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var systemInteraction: Bool
     @State private var gallery: PhotoSelection?
-    @State private var position = ScrollPosition(idType: String.self)
+    @State private var position: ScrollPosition
     @State private var browsingHistory = false
     @State private var nearBottom = true
     @State private var pastEnd = false
     @State private var scrolling = false
     @State private var emptyViewport = false
+    @State private var visibleTail: String?
+
+    init(store: Store, chatID: String, systemInteraction: Binding<Bool>) {
+        self.store = store
+        self.chatID = chatID
+        _systemInteraction = systemInteraction
+        // Warm opens already have their last message on the first layout. There
+        // may never be a change of ID to scroll to after the keyboard resizes.
+        _position = State(initialValue: chatID == "dots"
+            ? ScrollPosition(id: Self.endID, anchor: .bottom)
+            : ScrollPosition(idType: String.self))
+    }
 
     var body: some View {
         ScrollView {
@@ -73,18 +85,18 @@ private struct MessageHistory: View {
         // Preserve the reader's position during resizes. Do not issue a scroll
         // while the keyboard or an interactive drag is changing the viewport.
         .defaultScrollAnchor(browsingHistory ? .top : .bottom, for: .sizeChanges)
-        .scrollPosition($position)
+        .scrollPosition($position, anchor: dot ? .bottom : nil)
         .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { ids in
             guard dot, store.current.id == chatID else { return }
             let empty = !ids.contains { $0 != Self.endID }
             if empty != emptyViewport { emptyViewport = empty }
-            #if DEBUG && targetEnvironment(simulator)
-            store.simulatorVisibleRows = Set(ids)
-            #endif
         }
         .onScrollGeometryChange(for: HistoryEdge.self) { g in
             HistoryEdge(g)
         } action: { _, edge in
+            #if DEBUG && targetEnvironment(simulator)
+            if dot && store.current.id == chatID { store.simulatorViewport = edge.details }
+            #endif
             if nearBottom != edge.near { nearBottom = edge.near }
             if pastEnd != edge.pastEnd { pastEnd = edge.pastEnd }
         }
@@ -97,12 +109,20 @@ private struct MessageHistory: View {
             browsingHistory = gap > 16
         }
         .task(id: correctionID) {
-            // Allow keyboard and lazy layout changes to settle. A valid reading
-            // position above the bottom wins over incoming text.
             guard let id = correctionID else { return }
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            guard !Task.isCancelled, correctionID == id, store.current.id == chatID else { return }
-            pinLatest()
+            // The estimated scroll distance can say "at bottom" even when no
+            // row intersects the keyboard-sized viewport. Resolve the actual
+            // bubble first, then the edge if its final layout still needs it.
+            for delay in [80, 200] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard !Task.isCancelled, correctionID == id, store.current.id == chatID else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    if delay == 80 && visibleTail != id { position.scrollTo(id: id, anchor: .bottom) }
+                    else { position.scrollTo(edge: .bottom) }
+                }
+            }
         }
         .onChange(of: store.submission) {
             // A fast response can replace the outgoing row as the last ID in
@@ -127,13 +147,17 @@ private struct MessageHistory: View {
     }
 
     private var correctionID: String? {
-        guard dot, !scrolling, pastEnd || emptyViewport || (!browsingHistory && !nearBottom) else { return nil }
-        return store.messages.last?.id
+        guard dot, !scrolling, let id = store.messages.last?.id else { return nil }
+        if pastEnd || emptyViewport { return id }
+        return !browsingHistory && (!nearBottom || visibleTail != id) ? id : nil
     }
 
     private struct HistoryEdge: Equatable {
         let near: Bool
         let pastEnd: Bool
+        #if DEBUG && targetEnvironment(simulator)
+        let details: String
+        #endif
 
         init(_ geometry: ScrollGeometry) {
             let top = -geometry.contentInsets.top
@@ -141,6 +165,9 @@ private struct MessageHistory: View {
             let distance = end - geometry.contentOffset.y
             near = distance <= 16
             pastEnd = geometry.containerSize.height > 0 && distance < -8
+            #if DEBUG && targetEnvironment(simulator)
+            details = "视口 \(geometry.containerSize.height)，内容 \(geometry.contentSize.height)，距底 \(distance)"
+            #endif
         }
     }
 
@@ -163,6 +190,16 @@ private struct MessageHistory: View {
             .frame(maxWidth:.infinity,alignment:.topLeading)
             .padding(.horizontal,17)
             .id(message.id)
+            .onScrollVisibilityChange(threshold: 0.01) { visible in
+                guard dot, store.current.id == chatID else { return }
+                if store.messages.last?.id == message.id {
+                    visibleTail = visible ? message.id : nil
+                }
+                #if DEBUG && targetEnvironment(simulator)
+                if visible { store.simulatorVisibleRows.insert(message.id) }
+                else { store.simulatorVisibleRows.remove(message.id) }
+                #endif
+            }
             .transition(imageInsertion(for: message))
         }
     }

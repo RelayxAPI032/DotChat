@@ -161,7 +161,7 @@ import ImageIO
             try await wait { test.messages.last?.id == browserReply.id && test.messages.last?.browser == nil }
             guard test.messages.last?.text == browserReply.text else { throw APIError("清空浏览记录后丢失文字回复") }
             stage = "Dot 长回复期间输入与完成后追问"
-            let dotFollowUp = try await checkLongDotReply(test)
+            let (dotFollowUp, sendDelay) = try await checkLongDotReply(test)
             stage = "切换会话时立即还原草稿和消息"
             test.select(ordinary)
             guard test.draft == "未发送草稿", test.messages.last?.text == "已确认" else {
@@ -178,9 +178,15 @@ import ImageIO
             test.select(dots)
             // Check before yielding to any network refresh.
             guard test.messages.last == dotFollowUp else { throw APIError("重新打开 Dot 时最新回复未命中缓存") }
-            try await wait("重新打开 Dot 后追问不可见") {
-                test.readyForInput && test.simulatorVisibleRows.contains(dotFollowUp.id)
+            let reopened = ContinuousClock.now
+            do {
+                try await wait {
+                    test.readyForInput && test.simulatorVisibleRows.contains(dotFollowUp.id)
+                }
+            } catch {
+                throw APIError("重开未定位到追问，\(test.simulatorViewport)，可见行数 \(test.simulatorVisibleRows.count)，输入可用 \(test.readyForInput)，末条一致 \(test.messages.last?.id == dotFollowUp.id)")
             }
+            let reopenDelay = reopened.duration(to: .now)
             stage = "Dot 中文组词与多行输入"
             try await exerciseEditor(test, prefix: "Dot")
             guard let chatEditor, editor() === chatEditor, chatEditor.isFirstResponder else {
@@ -264,7 +270,7 @@ import ImageIO
             stage = "解除配对"
             test.disconnect()
             let _: Ack = try await api.post("/logout",[String:String]())
-            result = "PASS"
+            result = "PASS\nDot send to visible question: \(sendDelay)\nDot cache to visible reply: \(reopenDelay)\n"
         } catch {
             result = "FAIL \(stage) \(error.localizedDescription)"
         }
@@ -293,7 +299,7 @@ import ImageIO
         }
     }
 
-    private static func checkLongDotReply(_ store: Store) async throws -> Message {
+    private static func checkLongDotReply(_ store: Store) async throws -> (Message, Duration) {
         try await wait { store.readyForInput }
         store.draft = "模拟长回复"
         store.send()
@@ -328,14 +334,15 @@ import ImageIO
         guard let question = store.messages.last, question.role == "user", question.text == "长回复后追问",
               store.messages.dropLast().last == longReply else { throw APIError("追问时消息列表异常") }
         try await wait("追问没有出现在屏幕中") { store.simulatorVisibleRows.contains(question.id) }
-        guard sent.duration(to: .now) < .seconds(3) else { throw APIError("长回复后发送消息长时间无响应") }
+        let delay = sent.duration(to: .now)
+        guard delay < .seconds(3) else { throw APIError("长回复后发送消息长时间无响应") }
         try await wait("追问回复未显示") {
             guard let reply = store.messages.last, reply.replyTo == question.id else { return false }
             return !store.presentingReply && reply.text == "已收到追问。" && store.simulatorVisibleRows.contains(reply.id)
         }
         guard let reply = store.messages.last, store.messages.contains(longReply),
               store.messages.dropLast().last?.id == question.id else { throw APIError("追问后历史消息丢失或错序") }
-        return reply
+        return (reply, delay)
     }
 
     private static func checkSidebar(_ api: API, chatID: String, image: Data) async throws {

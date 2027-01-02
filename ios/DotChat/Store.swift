@@ -160,6 +160,7 @@ struct DraftStatus: Equatable, Sendable {
     }
     #if DEBUG && targetEnvironment(simulator)
     @ObservationIgnored var simulatorVisibleRows = Set<String>()
+    @ObservationIgnored var simulatorViewport = ""
     var simulatorDotPreview: Page? { recentPages["dots"] }
     #endif
     var projects: [Project] = []
@@ -1105,6 +1106,7 @@ struct DraftStatus: Equatable, Sendable {
         if current.id == "dots", loading { supersedeDotRead() }
         #if DEBUG && targetEnvironment(simulator)
         simulatorVisibleRows.removeAll()
+        simulatorViewport = ""
         #endif
         livePromptID = nil
         flushDeltas()
