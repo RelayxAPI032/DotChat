@@ -2,12 +2,16 @@ import SwiftUI
 
 struct ScheduleTemplate: Identifiable, Sendable {
     let emoji, title, prompt, cron: String
+    var browser: BrowserAction? = nil
     var id: String { title }
 
     static let suggestions: [Self] = [
         Self(emoji: "🎬", title: "推荐观看内容",
              prompt: "根据我的喜好推荐三部适合周末看的电影或剧集。注明类型、时长和推荐理由，不要剧透，尽量避免重复。",
              cron: "0 19 * * 5"),
+        Self(emoji: "📆", title: "每天帮我签到", prompt: "在授权网站签到", cron: "0 9 * * *", browser: .checkin),
+        Self(emoji: "🎁", title: "领取每日免费福利", prompt: "在授权网站领取免费福利", cron: "5 9 * * *", browser: .claim),
+        Self(emoji: "🔎", title: "关注网页内容变化", prompt: "检查网页更新", cron: "0 8 * * *", browser: .watch),
         Self(emoji: "📘", title: "帮我找到下一本心仪好书",
              prompt: "结合我的阅读偏好推荐一本还没有推荐过的书。告诉我作者、看点、适合的读者和可以先试读的章节。",
              cron: "0 10 * * 0"),
@@ -94,7 +98,12 @@ struct ScheduleGallery<Existing: View>: View {
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         return Button { create(item) } label: {
             HStack(spacing: 16) {
-                Text(item.emoji).font(.title3).accessibilityHidden(true)
+                if let action = item.browser {
+                    Image(systemName: action.symbol).font(.title3).foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                } else {
+                    Text(item.emoji).font(.title3).accessibilityHidden(true)
+                }
                 Text(item.title).font(.body).multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }

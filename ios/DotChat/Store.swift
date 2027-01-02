@@ -703,7 +703,29 @@ struct DraftStatus: Equatable, Sendable {
         if delivery.pending[chat.id] != nil { updated.status = "running" }
         current = updated
     }
+    func clearBrowserReferences() {
+        recentPages["dots"] = nil
+        if current.id == "dots" {
+            for index in messages.indices where messages[index].browser != nil {
+                messages[index].browser = nil
+            }
+        }
+        persist()
+    }
+
     private func consume(_ f: Frame) {
+        if f.type == "browserCleared", f.chatId == "dots" {
+            if current.id == "dots" {
+                if loading { queued.append(f); return }
+                guard f.seq > floor else { return }
+                floor = f.seq
+                if let revision = f.historyRevision, revision == dotPageRevision + 1 {
+                    dotPageRevision = revision
+                }
+            }
+            clearBrowserReferences()
+            return
+        }
         if f.type == "messageDeleted", f.chatId == "dots", let id = f.messageId {
             if current.id == "dots" {
                 if loading { queued.append(f); return }

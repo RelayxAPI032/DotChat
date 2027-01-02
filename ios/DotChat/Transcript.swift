@@ -299,7 +299,7 @@ private struct TranscriptRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if dot, (message.role == "user" || !message.text.isEmpty || !message.files.isEmpty || message.proposal != nil),
+            if dot, (message.role == "user" || !message.text.isEmpty || !message.files.isEmpty || message.proposal != nil || message.browser != nil),
                clock.startsGroup(message.created, after: previousTime) {
                 DotTimeLabel(time: message.created, clock: clock, role: message.role)
                     .padding(.top, previousTime == nil ? 0 : 6)
@@ -462,7 +462,7 @@ private struct TranscriptRow: View {
 
     private var textReply: some View {
         VStack(alignment:.leading,spacing:5) {
-            if !message.tools.isEmpty { ToolDetails(tools:message.tools) }
+            if !dot && !message.tools.isEmpty { ToolDetails(tools:message.tools) }
             if !visibleText.isEmpty {
                 if dot {
                     DotBubbles(text:visibleText, streaming:streaming)
@@ -478,10 +478,15 @@ private struct TranscriptRow: View {
                 } else {
                     RichText(text:visibleText,streaming:streaming)
                 }
-            } else if streaming && message.approvals.isEmpty && message.proposal == nil {
+            } else if streaming && message.approvals.isEmpty && message.proposal == nil && message.browser == nil {
                 ReplyProgress(dot:dot)
             }
-            if !message.diff.isEmpty { DiffButton(diff:message.diff) }
+            if dot, let reference = message.browser {
+                BrowserReplyCard(store: store, messageID: message.id, reference: reference)
+                    .padding(.top, visibleText.isEmpty ? 0 : 6)
+                    .contextMenu { dotActions }
+            }
+            if !dot && !message.diff.isEmpty { DiffButton(diff:message.diff) }
             ForEach(message.approvals) { approval in ApprovalRequest(store:store,approval:approval) }
             if let proposal = message.proposal, !proposal.isEmpty {
                 DotsProposal(api: store.api, json: proposal) { dotActions }
@@ -575,13 +580,13 @@ private struct ApprovalRequest: View {
                 } label: {
                     Text("拒绝").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 Button {
                     store.approve(approval.id, allow: true)
                 } label: {
                     Text("允许一次").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
             }
             .controlSize(.large)
         }

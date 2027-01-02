@@ -23,7 +23,12 @@ const engine = {
   },
   async run(input, emit) {
     emit({type:'thread',threadId:input.threadId || randomUUID()});
-    if (input.prompt === '整段推送') {
+    if (input.prompt === '模拟网页回复') {
+      emit({type:'tool',text:'不应进入 Dot 气泡'});
+      emit({type:'diff',text:'不应进入 Dot 气泡'});
+      emit({type:'visit',url:'https://example.org/news?sample=hidden'});
+      emit({type:'delta',text:'已查阅活动页面。'});
+    } else if (input.prompt === '整段推送') {
       if(input.model!=='relay-demo'||input.effort!=='persistent')throw Error('Model or effort mismatch');
       emit({type:'delta',text:'收到。即使整段到达，也要逐字显示。👨‍👩‍👦 让我们检查输入、输出、换行和回复工具栏。\n\n**检查完成**'});
     } else if (input.prompt.startsWith('周日的安排是什么？')) {

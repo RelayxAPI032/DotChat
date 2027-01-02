@@ -96,6 +96,8 @@ import ImageIO
                   case .shortcut("回家")? = DotCommand.parse("运行快捷指令「回家」", name: "Dot", zone: .gmt),
                   case .sms("12345", "已到")? = DotCommand.parse("给12345发短信说已到", name: "Dot", zone: .gmt),
                   case .push(true)? = DotCommand.parse("打开回复推送", name: "Dot", zone: .gmt),
+                  case .browser? = DotCommand.parse("帮我打开浏览器", name: "Dot", zone: .gmt),
+                  case nil = DotCommand.parse("打开 https://example.org/ 签到", name: "Dot", zone: .gmt),
                   case nil = DotCommand.parse("不要打开回复推送", name: "Dot", zone: .gmt)
             else { throw APIError("Dot 本机指令识别异常") }
             stage = "Dot 跨日与时间间隔"
@@ -124,6 +126,20 @@ import ImageIO
             struct Profile: Decodable { var memory: String }
             let profile: Profile = try await api.get("/dots")
             guard profile.memory.contains("蓝色") else { throw APIError("记忆未更新") }
+            stage = "Dot 网页回复、预览与清空记录"
+            try await wait { test.readyForInput }
+            test.draft = "模拟网页回复"
+            test.send()
+            try await wait { !test.current.busy && test.messages.last?.browser?.count == 1 }
+            guard let browserReply = test.messages.last, browserReply.tools.isEmpty, browserReply.diff.isEmpty,
+                  browserReply.text == "已查阅活动页面。" else { throw APIError("Dot 回复混入工具详情") }
+            let history = try await api.browserHistory(messageID: browserReply.id)
+            guard let visit = history.items.first, visit.id == browserReply.browser?.visitId,
+                  visit.address?.absoluteString == "https://example.org/news",
+                  visit.messageId == browserReply.id, !visit.preview else { throw APIError("网页记录与原回复不一致") }
+            let _: Ack = try await api.post("/dots/browser/clear", ["confirm": true])
+            try await wait { test.messages.last?.id == browserReply.id && test.messages.last?.browser == nil }
+            guard test.messages.last?.text == browserReply.text else { throw APIError("清空浏览记录后丢失文字回复") }
             stage = "切换会话时立即还原草稿和消息"
             test.select(ordinary)
             guard test.draft == "未发送草稿", test.messages.last?.text == "已确认" else {

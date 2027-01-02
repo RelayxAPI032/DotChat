@@ -37,7 +37,12 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - run: npm ci
       - run: npm run build
-      - run: npm test
+      - name: Run server tests with sandboxed Chromium and offline pages
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          test -x "$chrome"
+          DOTCHAT_TEST_CHROME="$chrome" npm test
 
   ios:
     name: iPhone IPA
@@ -123,6 +128,11 @@ jobs:
             xcrun simctl launch --terminate-running-process "$device" "$bundle" -previewChat -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
             sleep 3
             xcrun simctl io "$device" screenshot "build/Screenshots/chat-$mode.png"
+            for screen in Browser BrowserHistory; do
+              xcrun simctl launch --terminate-running-process "$device" "$bundle" "-preview$screen" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+              sleep 3
+              xcrun simctl io "$device" screenshot "build/Screenshots/$screen-$mode.png"
+            done
           done
           for screen in Sidebar Pair Dots Settings Waiting ImageEdit Phone Reminders DotsKeyboard Images Templates Tasks Library LibraryImage LibraryText Customize Titles Explore; do
             case "$screen" in

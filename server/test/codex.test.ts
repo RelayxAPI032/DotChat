@@ -15,6 +15,7 @@ const complete = (status='completed', items=[]) => event('turn/completed', {turn
 let state = 0
 let prompt = ''
 let mode
+let isolated = false
 require('node:readline').createInterface({input:process.stdin}).on('line', line=>{
   const {id, method, params:p, result, error} = JSON.parse(line)
   const reply = result => send({id, result})
@@ -44,6 +45,18 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line=
     assert.equal(p.cwd,process.cwd())
     mode=p.sandbox
     assert.equal(p.approvalPolicy,mode==='read-only'?'never':'on-request')
+    if (p.isolatedDynamicTools) {
+      assert.equal(method,'thread/start')
+      assert.equal(p.ephemeral,true)
+      assert.equal(mode,'read-only')
+      assert.deepEqual(p.dynamicTools,[])
+      assert.deepEqual(p.environments,[])
+      assert.match(p.baseInstructions,/网页摘要/)
+      assert.ok(p.developerInstructions)
+      isolated=true
+      return reply({thread:{id:threadId,cwd:p.cwd,ephemeral:true},model:p.model,
+        isolatedDynamicTools:p.model!=='no-isolation'})
+    }
     if (method === 'thread/resume') {
       assert.equal(p.threadId,threadId)
       assert.equal(p.developerInstructions, 'testing')
@@ -53,11 +66,39 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line=
   if (method === 'turn/start') {
     prompt=p.input[0].text
     assert.equal(p.threadId,threadId)
+    if (isolated) {
+      assert.deepEqual(Object.keys(p).sort(),['environments','input','threadId'])
+      assert.deepEqual(p.environments,[])
+      assert.equal(p.input.length,1)
+      assert.equal(p.input[0].type,'text')
+      reply({turn:{id:turnId}})
+      return complete('completed',[{type:'agentMessage',id:'a',phase:'final_answer',text:'正文摘要'}])
+    }
     assert.equal(p.sandboxPolicy.type,mode==='read-only'?'readOnly':'workspaceWrite')
     assert.equal(p.sandboxPolicy.networkAccess,false)
     if(prompt==='failure') return send({id,error:{message:'401 do-not-repeat-this',code:400}})
     if(prompt==='crash') return process.exit(1)
     if(prompt==='invalid') return process.stdout.write('invalid\n')
+    if(prompt==='dot-narration-only'){
+      reply({turn:{id:turnId}})
+      return complete('completed',[
+        {type:'agentMessage',phase:'commentary',id:'a',text:'过程说明'},
+        {type:'agentMessage',phase:'partial_answer',id:'b',text:'中间结果'}
+      ])
+    }
+    if(prompt==='dot-final'){
+      reply({turn:{id:turnId}})
+      event('item/agentMessage/delta',{delta:'过程说明',itemId:'a'})
+      event('item/completed',{item:{type:'agentMessage',phase:'commentary',id:'a',text:'过程说明'}})
+      event('item/completed',{item:{type:'commandExecution',command:'diagnostic',status:'completed'}})
+      event('item/completed',{item:{type:'webSearch',action:{type:'search',query:'ignored'}}})
+      const page={type:'webSearch',action:{type:'openPage',url:'https://example.org/news'}}
+      event('item/completed',{item:page})
+      event('item/agentMessage/delta',{delta:'最终',itemId:'b'})
+      const final={type:'agentMessage',id:'b',phase:'final_answer',text:'最终答复'}
+      event('item/completed',{item:final})
+      return complete('completed',[page,final])
+    }
     if(prompt==='stream'){
       assert.equal(p.model,'base')
       assert.equal(p.effort,'high')
@@ -145,6 +186,37 @@ test('Codex: resume isolates replay events and merges split Unicode, deltas and 
   assert.deepEqual(events.filter(e => e.type === 'usage'), [{type:'usage',text:'7 / 100 tokens'}])
   assert.deepEqual(events.filter(e => e.type === 'diff'), [{type:'diff',text:'patch'}])
   assert.ok(events.some(e => e.type === 'tool' && e.text.includes('workspace')))
+})
+
+test('Dot: only the final answer and actual web visits cross the boundary',async t=>{
+  const codex=engine()
+  t.after(()=>codex.close())
+  const events:EngineEvent[]=[]
+  await codex.run(input('dot-final',{finalOnly:true}),e=>events.push(e))
+  assert.deepEqual(events,[
+    {type:'thread',threadId:'chat'},
+    {type:'visit',url:'https://example.org/news'},
+    {type:'delta',text:'最终答复'}
+  ])
+  const legacy:EngineEvent[]=[]
+  await codex.run(input('stream',{finalOnly:true,model:'base',effort:'high',
+    images:['/tmp/example.png','data:image/png;base64,AA==']}),e=>legacy.push(e))
+  assert.deepEqual(legacy.filter(e=>e.type==='delta'),[{type:'delta',text:'done'}])
+  const partial:EngineEvent[]=[]
+  await assert.rejects(codex.run(input('dot-narration-only',{finalOnly:true}),e=>partial.push(e)),/最终答复/)
+  assert.ok(!partial.some(e=>e.type==='delta'))
+})
+
+test('Codex: webpage excerpts require confirmed isolation, even with the default model', async t => {
+  const codex = engine()
+  t.after(() => codex.close())
+  const job = input('page', {pageSummary:true,finalOnly:true,mode:'read-only',instructions:'只概括正文'})
+  const events: EngineEvent[]=[]
+  await assert.rejects(codex.run({...job,model:'no-isolation'},e=>events.push(e)),/无法隔离/)
+  await assert.rejects(codex.run({...job,threadId:'chat'},e=>events.push(e)),/纯文本/)
+  await assert.rejects(codex.run({...job,images:['image']},e=>events.push(e)),/纯文本/)
+  await codex.run(job,e=>events.push(e))
+  assert.deepEqual(events,[{type:'thread',threadId:'chat'},{type:'delta',text:'正文摘要'}])
 })
 
 test('Codex: approvals are run-specific and single use', {timeout: 10_000}, async t => {

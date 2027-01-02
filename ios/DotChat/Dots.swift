@@ -29,6 +29,9 @@ struct DotsTask: Identifiable, Decodable, Sendable {
     let nextRun: Int64
     let lastRun: Int64?
     let lastStatus: String?
+    let browser: BrowserPlan?
+    let needsAttention: Bool?
+    let runs: [DotTaskRun]?
 
     func date(_ milliseconds: Int64) -> String {
         let formatter = DateFormatter()
@@ -40,12 +43,19 @@ struct DotsTask: Identifiable, Decodable, Sendable {
     }
 }
 
+struct DotTaskRun: Decodable, Sendable {
+    let started, finished: Int64
+    let status: String
+    let messageId: String?
+}
+
 struct TaskChange: Encodable, Sendable {
     enum Action: String, Encodable, Sendable { case create, update, pause, resume, run, delete }
     let action: Action
     let id: String?
     let revision: Int?
     var title, prompt, cron, timezone: String?
+    var browser: BrowserPlan?
 }
 
 private extension API {
@@ -109,7 +119,11 @@ private struct DotsPane: View {
     @State private var configuration: DotsConfiguration?
     @State private var editor: Editor?
     @State private var deleting: DotsTask?
+    @State private var runHistory: DotsTask?
+    @State private var confirmingRun: DotsTask?
     @State private var forgetRevision: Int?
+    @State private var resetRevision: Int?
+    @State private var resetDone = false
     @State private var changingID: String?
     @State private var requestID = UUID()
     @State private var failure: String?
@@ -140,6 +154,17 @@ private struct DotsPane: View {
     var body: some View {
         content
             .navigationTitle(page.title)
+            .confirmationDialog("重新开始上下文？", isPresented: Binding(
+                get: { resetRevision != nil }, set: { if !$0 { resetRevision = nil } }
+            ), titleVisibility: .visible, presenting: resetRevision) { revision in
+                Button("重新开始") { resetContext(revision: revision) }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("从下一条消息开始使用新上下文，清除近期摘要。长期记忆、原对话、已保存的账号和定时任务都会保留。")
+            }
+            .alert("下一条消息将使用新上下文", isPresented: $resetDone) {
+                Button("好", role: .cancel) {}
+            }
             .alert("清除全部记忆？", isPresented: Binding(
                 get: { forgetRevision != nil }, set: { if !$0 { forgetRevision = nil } }
             ), presenting: forgetRevision) { version in
@@ -184,6 +209,17 @@ private struct DotsPane: View {
                     ScheduleEditor(api: api, task: task, timezone: timezone, template: template)
                 }
             }
+            .sheet(item: $runHistory) { task in
+                TaskRunHistory(api: api, task: task)
+            }
+            .confirmationDialog("立即运行一次？", isPresented: Binding(
+                get: { confirmingRun != nil }, set: { if !$0 { confirmingRun = nil } }
+            ), titleVisibility: .visible, presenting: confirmingRun) { task in
+                Button("运行一次") { change(task, .run) }
+                Button("取消", role: .cancel) {}
+            } message: { task in
+                if let plan = task.browser { Text(verbatim: plan.summary) }
+            }
             .confirmationDialog("删除定时任务？", isPresented: Binding(
                 get: { deleting != nil }, set: { if !$0 { deleting = nil } }
             ), titleVisibility: .visible, presenting: deleting) { task in
@@ -205,6 +241,23 @@ private struct DotsPane: View {
                     await reload()
                 }
             }
+    }
+
+    private func resetContext(revision: Int) {
+        guard changingID == nil else { return }
+        changingID = "context"
+        requestID = UUID()
+        Task {
+            do {
+                try await api.saveDots("/dots/context/reset", ["revision": revision])
+                changingID = nil
+                resetDone = true
+                await reload()
+            } catch {
+                changingID = nil
+                failure = error.localizedDescription
+            }
+        }
     }
 
     private func clearMemory(revision: Int) {
@@ -239,12 +292,7 @@ private struct DotsPane: View {
                     ProgressView("正在载入任务…")
                 }
                 if let configuration, !configuration.tasks.isEmpty {
-                    ForEach(configuration.tasks) { task in
-                        taskRow(task)
-                            .padding(16)
-                            .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 24))
-                            .disabled(changingID != nil)
-                    }
+                    taskGroups(configuration.tasks)
                 }
             }
             .refreshable { await reload() }
@@ -267,6 +315,28 @@ private struct DotsPane: View {
         } else {
             ProgressView("正在载入设置…")
         }
+    }
+
+    @ViewBuilder private func taskGroups(_ tasks: [DotsTask]) -> some View {
+        let attention = tasks.filter { $0.needsAttention == true }
+        let other = tasks.filter { $0.needsAttention != true }
+        if !attention.isEmpty {
+            Label("需要你处理", systemImage: "exclamationmark.circle")
+                .font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(attention) { task in taskCard(task) }
+            if !other.isEmpty {
+                Text("其他任务").font(.headline).accessibilityAddTraits(.isHeader)
+                    .padding(.top, 8)
+            }
+        }
+        ForEach(other) { task in taskCard(task) }
+    }
+
+    private func taskCard(_ task: DotsTask) -> some View {
+        taskRow(task)
+            .padding(16)
+            .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 24))
+            .disabled(changingID != nil)
     }
 
     private func reloadNotice(_ message: String) -> some View {
@@ -330,9 +400,18 @@ private struct DotsPane: View {
                     Label("角色、个人偏好与长期记忆", systemImage: "person.text.rectangle")
                 }
                 LabeledContent("默认时区", value: data.profile.timezone)
+                Button("重新开始上下文", systemImage: "arrow.counterclockwise") {
+                    resetRevision = data.profile.revision
+                }
+                .disabled(running)
+            }
+            if data.tasks.contains(where: { $0.needsAttention == true }) {
+                Section("需要你处理") {
+                    ForEach(data.tasks.filter { $0.needsAttention == true }) { task in taskRow(task) }
+                }
             }
             Section {
-                ForEach(data.tasks) { task in
+                ForEach(data.tasks.filter { $0.needsAttention != true }) { task in
                     taskRow(task)
                 }
                 Button("新建定时任务", systemImage: "plus") {
@@ -358,6 +437,10 @@ private struct DotsPane: View {
             } label: {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(task.title).font(.headline)
+                    if let plan = task.browser {
+                        Label(plan.action.title + " · " + (plan.host ?? plan.url), systemImage: plan.action.symbol)
+                            .foregroundStyle(.secondary)
+                    }
                     Text(Schedule(task.cron).summary + " · " + task.timezone)
                     if task.enabled {
                         Text("下次运行 \(task.date(task.nextRun))")
@@ -382,7 +465,11 @@ private struct DotsPane: View {
                     Button(task.enabled ? "暂停" : "恢复", systemImage: task.enabled ? "pause" : "play") {
                         change(task, task.enabled ? .pause : .resume)
                     }
-                    Button("立即运行一次", systemImage: "play.circle") { change(task, .run) }
+                    Button("运行记录", systemImage: "clock.arrow.circlepath") { runHistory = task }
+                    Button("立即运行一次", systemImage: "play.circle") {
+                        if task.browser != nil { confirmingRun = task }
+                        else { change(task, .run) }
+                    }
                         .disabled(running)
                     Button("删除任务", systemImage: "trash", role: .destructive) { deleting = task }
                         .disabled(task.lastStatus == "运行中")
@@ -664,7 +751,7 @@ private struct Schedule: Equatable {
     }
 }
 
-private struct ScheduleEditor: View {
+struct ScheduleEditor: View {
     let api: API
     let task: DotsTask?
     let defaultZone: String
@@ -672,25 +759,33 @@ private struct ScheduleEditor: View {
     @State private var prompt: String
     @State private var schedule: Schedule
     @State private var zone: String
+    @State private var website: WebsiteTaskDraft
+    @State private var config: BrowserConfig?
 
-    init(api: API, task: DotsTask?, timezone: String, template: ScheduleTemplate? = nil) {
+    init(api: API, task: DotsTask?, timezone: String, template: ScheduleTemplate? = nil,
+         webpage: BrowserVisit? = nil) {
         self.api = api
         self.task = task
         defaultZone = timezone
-        _title = State(initialValue: task?.title ?? template?.title ?? "")
+        let suggestedTitle = webpage.map { String($0.title.prefix(48)) }
+        _title = State(initialValue: task?.title ?? template?.title ?? suggestedTitle ?? "")
         _prompt = State(initialValue: task?.prompt ?? template?.prompt ?? "")
         _schedule = State(initialValue: Schedule(task?.cron ?? template?.cron ?? "0 9 * * *"))
         _zone = State(initialValue: timezone)
+        let initial = webpage.map { BrowserPlan(action: .watch, url: $0.url) }
+        _website = State(initialValue: WebsiteTaskDraft(plan: task?.browser ?? initial, suggestion: template?.browser))
     }
 
     private var dirty: Bool {
         title != (task?.title ?? "") || prompt != (task?.prompt ?? "") ||
-            schedule != Schedule(task?.cron ?? "0 9 * * *") || zone != defaultZone
+            schedule != Schedule(task?.cron ?? "0 9 * * *") || zone != defaultZone ||
+            website.plan != task?.browser
     }
 
     private var valid: Bool {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && title.utf16.count <= 100 &&
-            !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && prompt.utf16.count <= 4000 &&
+            (website.enabled ? website.valid(config) :
+                (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && prompt.utf16.count <= 4000)) &&
             !schedule.cron.isEmpty && schedule.cron.utf16.count <= 100
     }
 
@@ -698,7 +793,8 @@ private struct ScheduleEditor: View {
         DotsEditor(title: task == nil ? "新建定时任务" : "编辑定时任务", dirty: dirty, valid: valid) {
             let change = TaskChange(action: task == nil ? .create : .update,
                                     id: task?.id, revision: task?.revision,
-                                    title: title, prompt: prompt, cron: schedule.cron, timezone: zone)
+                                    title: title, prompt: website.plan?.summary ?? prompt, cron: schedule.cron, timezone: zone,
+                                    browser: website.plan)
             try await api.saveDots("/dots/task", change)
         } content: {
             Section {
@@ -708,7 +804,20 @@ private struct ScheduleEditor: View {
                     Text("名称不能超过 100 个字符。").foregroundStyle(.red)
                 }
             }
-            DotsField("任务内容", hint: "希望 Dots 做什么？", text: $prompt, limit: 4000)
+            if task?.browser == nil {
+                Section {
+                    Picker("执行方式", selection: $website.enabled) {
+                        Text("助手").tag(false)
+                        Text("浏览器").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            if website.enabled {
+                WebsiteTaskFields(api: api, zone: zone, draft: $website, config: $config)
+            } else {
+                DotsField("任务内容", hint: "希望 Dots 做什么？", text: $prompt, limit: 4000)
+            }
             Section {
                 Picker("重复", selection: $schedule.frequency) {
                     ForEach(Schedule.Frequency.allCases, id: \.self) { frequency in
@@ -851,11 +960,11 @@ private struct ProposalReview: View {
     @ViewBuilder private var actions: some View {
         if proposal.destructive {
             Button("确认删除", role: .destructive) { decide(true) }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
         } else {
-            Button("确认") { decide(true) }.buttonStyle(.borderedProminent)
+            Button("确认") { decide(true) }.buttonStyle(.glassProminent)
         }
-        Button("取消") { decide(false) }.buttonStyle(.bordered)
+        Button("取消") { decide(false) }.buttonStyle(.glass)
     }
 
     private func checkStatus(afterFailure: String? = nil) async {

@@ -73,6 +73,11 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
     var media: [MessageMedia]?
     var projectFiles: [ProjectFileReference]?
     var model: String?
+    var browser: BrowserReference?
+}
+struct BrowserReference: Codable, Equatable, Sendable {
+    let visitId: String
+    let count: Int
 }
 struct Approval: Codable, Identifiable, Equatable, Sendable { var id: String; var text: String }
 struct Attachment: Codable, Hashable, Sendable {

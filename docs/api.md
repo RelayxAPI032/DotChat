@@ -40,6 +40,161 @@ revision and broadcasts the updated chat header. The fixed chat ID remains "dots
 Direct rename messages without attachments complete locally. For creative naming requests the
 server consumes a final [[DOT_NAME:…]] line internally. Scheduled runs cannot rename Dot.
 
+## Dot replies, context and schedules
+
+For the fixed `dots` chat the server selects the last explicit Codex
+`agentMessage.phase=final_answer` at completion. If no final phase exists it
+uses the last nonempty unphased answer. A turn with only commentary or partial
+answers reports a missing final answer. Commentary, normal tool
+output, usage and file diffs are excluded from new Dot messages. The iPhone
+also hides legacy tools and diffs for this chat. Approvals, proposals and media
+are independent of the text. Other chats retain normal streaming and tools.
+Only completed web searches with an actual `openPage` or `findInPage` URL
+create search history, up to eight distinct URLs per turn. A query or a link
+in generated Markdown is insufficient.
+
+Authenticated `POST /dots/context/reset` takes `{revision:Int}` and returns Ack.
+It resets the Dot thread pointer, records a message sequence boundary for image
+context, drops recent summaries and increments the profile revision. The profile,
+long-term memory, daily files, past messages, original Codex thread, accounts and
+tasks remain. Busy and stale requests return 409. The chat command `/new`
+proposes the same operation using `/dots/confirm`. The commands `/tasks`,
+“今天有哪些任务” and “哪些任务需要我处理” read the current server task state in
+the Dot time zone without starting a model turn.
+
+`GET /dots` includes `tasks`. Each task has
+`{id:UUID, revision:Int, title, prompt, cron, timezone, enabled:Bool, nextRun:Int, lastRun?:Int, lastStatus?, browser?:BrowserPlan, needsAttention?:Bool, runs?:[Run]}`.
+Each run is `{started:Int, finished:Int, status, messageId?:UUID}`. The most
+recent 20 are returned newest first. A message ID links to browser history if
+available at completion. Paused and failed runs can require user attention.
+
+`POST /dots/task` takes a change and returns Ack. Create with
+`{action:"create",title,prompt,cron,timezone?,browser?}`. Use a five-field Cron
+and an IANA time zone. Update with `{action:"update",id,revision,title?,prompt?,cron?,timezone?,browser?}`.
+Omitting browser preserves the current plan; explicit null removes it. Other
+actions are `pause`, `resume`, `run` and `delete`, with id and revision.
+Editing, pausing, resuming, running or deleting a browser job requires the
+current task revision. A login ID is rechecked on confirmation, manual run,
+resume and execution. Browser jobs execute only the structured plan. Prompt text
+cannot grant extra actions. A plain text schedule never gains browser authority
+from its title or prompt. The iPhone should check `GET /dots/browser` before
+saving browser changes because older servers ignore unknown fields.
+
+The scheduler waits for a busy Dot chat and defers browser jobs while a login
+is active. It persists the next occurrence before dispatch, does not replay an
+interrupted job, and marks expired logins, challenges and unsafe operations for
+review. A task requiring a new login pauses automatically. Manual runs keep the
+schedule. Successful runs clear the attention flag. A watch with unchanged
+content still records its result but suppresses the completion push.
+
+## Browser API
+
+All endpoints below require the paired device bearer. JSON bodies reject
+additional fields. Responses are no-store. Errors use 400 for invalid input,
+401 for missing or revoked device authorization, 403 for an unauthorized site,
+404 for unavailable images, 409 for concurrency or configuration conflicts,
+410 for expired login windows and 422 for conflicting accepted request IDs.
+
+### Plans and browser commands
+
+```json
+{
+  "requestId": "4b170745-fefb-4c44-9a54-fb7b49002780",
+  "plan": {
+    "action": "watch",
+    "url": "https://example.org/offers",
+    "label": "限免"
+  }
+}
+```
+
+- `GET /dots/browser` returns `{installed:Bool,hosts:[String],accounts:[{id:UUID,host,saved:Int,previews:Bool}],issue?:String}`.
+  Invalid host configuration disables browsing and returns a setup hint in issue.
+  Installed indicates that the executable is present. Launch and login validity
+  are checked during use. Account IDs are opaque references.
+- `POST /dots/browser/run` accepts the example shape with a new request UUID
+  and a BrowserPlan. The server creates the ordinary Dot message pair and sends
+  updates via existing HTTPS/WSS mechanisms. Ack confirms acceptance. Repeat the
+  identical body after an ambiguous failure. A signed-in single run requires
+  an explicit `/approve` decision on the assistant message within three minutes.
+  `/stop` is supported, `/steer` is unavailable. Stopping cannot undo a click.
+- Direct text-only Dot commands to `/send` can also open, summarize, follow a
+  link, watch, check in or claim. A recurring command first creates the regular
+  confirmation proposal. An explicit browser command that fails validation
+  yields an actionable local reply. Recognized sensitive links in short browser
+  commands are rejected before acceptance. Do not include credentials in text.
+- BrowserPlan has `{action,url,via?,label?,success?,accountId?}`. URL is an authorized
+  HTTPS site, standard port, up to 2048 UTF-16 units. Credentials, likely login
+  tokens, one-time URLs and non-route fragments are rejected. Fields via, label
+  and success are trimmed text up to 48 UTF-16 units. Optionally supply via for
+  a reward, summary or watch to follow one exact, visible same-site link first.
+  An ambiguous link ends the operation before any reward click. No script, CSS selector,
+  executable path, proxy or browser storage is accepted from the client.
+
+| Action | Behavior |
+| --- | --- |
+| `open` | Load the page and capture a preview. |
+| `click` | Require an exact label and a single visible same-site link. Navigate to its HTTPS target. |
+| `watch` | Compare a digest of visible body text or only lines containing label. Store a baseline separately per task, site URL, login and label. |
+| `summarize` | Public content only. No account or label. Send up to 16,000 UTF-16 units of visible text to a separate read-only ephemeral Codex turn only after verifying tool isolation. No tools, environment, files, connectors or existing threads are passed. If unsupported, keep the preview and report that the summary was unavailable. |
+| `checkin`, `claim` | Require accountId. Optionally specify the exact reward button label and expected success line of 3–48 units. Without them, use common Chinese or English labels. |
+
+The server accepts one exact website login per host. Scheduled browser plans
+run under the original confirmation. Account replacement invalidates existing
+references. Before clicking, the server reserves a daily occurrence for the
+hostname and action using the Dot default calendar day, including manual runs.
+The selected task time zone controls triggering. No second click follows a
+timeout or an ambiguous response. Unverified outcomes never count as confirmed
+rewards. This is a best-effort UI check, not an attestation from the merchant.
+
+### Login
+
+- `POST /dots/browser/login` takes `{url,replace?:UUID}`. When replacing an
+  existing login, supply its current ID. The response is a LoginFrame
+  `{id:UUID,frame:UUID,host,expires:Int,image:Base64JPEG}`. The ID is scoped to the
+  initiating device and expires within five minutes. Only one browser
+  operation can own the live window at once. Each new screenshot replaces
+  the previous frame. A frame is single-use and valid for at most 60 seconds
+  while the page URL is unchanged. On a 409, refresh before acting again.
+- `POST /dots/browser/login/step` accepts `{id,action:"refresh"}`,
+  `{id,frame,action:"tap",x:Number,y:Number}` or `{id,frame,action:"scroll",down:Bool}`
+  and returns another LoginFrame. Coordinates are normalized 0–1 from the
+  displayed image's top left. Refresh obtains a new frame without reloading
+  the site. No keyboard input or arbitrary script is accepted.
+- Send `{id,frame,action:"save",previews:Bool}` only after the user checks the
+  account. Saving closes the window, replaces the site session and issues a
+  new account ID. `{id,action:"cancel"}` closes without saving. Both return
+  Ack. Replacing a login from the app pauses its enabled tasks.
+  Login frames are transient and never enter message history.
+- `POST /dots/browser/disconnect` takes `{host,id:UUID}` and returns Ack.
+  It pauses bound tasks and removes the saved local session. It does not revoke
+  the site's own token. Editing a task to change a saved login leaves it paused.
+
+### Visits and cleanup
+
+Dot assistant messages may include `browser:{visitId:UUID,count:Int}` pointing
+to the latest visit for this reply. The full message is updated while browsing.
+WSS never includes JPEG bytes or browser state. Reads are shared by paired
+devices. A preview can expire independently of the surviving text reply.
+
+- `GET /dots/browser/history?messageId=UUID&before=UUID` returns
+  `{items:[Visit],next?:UUID}`, newest first, at most 30. Both filters are
+  optional. Use the returned next as before with the same message filter.
+  A Visit has `{id:UUID,messageId:UUID,created:Int,title,url,excerpt,preview:Bool,source:"browser"|"search",status,links?:[{title,url}]}`.
+  URLs omit query and fragment. Public captures can include up to eight
+  visible same-site links. Search visits contain the sanitized address and,
+  when a result has that exact URL, its public title and snippet. Login
+  challenges and accounts without preview consent retain only a site and result.
+- `GET /dots/browser/preview?id=UUID` returns a private no-store JPEG, at most
+  512 KiB. No user-controlled file paths or external URLs are accepted.
+- `POST /dots/browser/clear` requires `{confirm:true}`. Ack clears visits,
+  snapshots, watch baselines and message references. The server increments
+  historyRevision and sends `{type:"browserCleared",chatId:"dots",historyRevision,seq}`.
+  Clear cached references or reload the Dot page. Task history, text messages,
+  sessions and short-lived click reservations remain. Deleting a single Dot
+  assistant message cascades to its visits. Visits are limited to 120 and
+  30 days. Expired entries are pruned when starting, reading or recording.
+
 ## Dot completion notifications
 
 Authenticated POST /dots/push accepts {enabled:true,token,topic} or {enabled:false}

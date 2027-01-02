@@ -4,7 +4,7 @@ import MessageUI
 import UserNotifications
 
 @MainActor @Observable final class DotRoute {
-    enum Destination: Equatable { case chat, phone }
+    enum Destination: Equatable { case chat, phone, browser }
     static let shared = DotRoute()
     var request: Destination?
 }
@@ -27,12 +27,23 @@ struct OpenPhoneIntent: AppIntent {
     }
 }
 
+struct OpenDotBrowserIntent: AppIntent {
+    static let title: LocalizedStringResource = "打开 Dot 浏览器"
+    static var supportedModes: IntentModes { .foreground }
+    @MainActor func perform() async throws -> some IntentResult {
+        DotRoute.shared.request = .browser
+        return .result()
+    }
+}
+
 struct DotShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: OpenDotIntent(), phrases: ["打开 \(.applicationName) 的对话"],
                     shortTitle: "打开 Dot 对话", systemImageName: "bubble.left")
         AppShortcut(intent: OpenPhoneIntent(), phrases: ["打开 \(.applicationName) 的手机操作"],
                     shortTitle: "iPhone 操作", systemImageName: "iphone")
+        AppShortcut(intent: OpenDotBrowserIntent(), phrases: ["打开 \(.applicationName) 的浏览器"],
+                    shortTitle: "打开 Dot 浏览器", systemImageName: "safari")
     }
 }
 
@@ -87,6 +98,8 @@ extension Store {
             do {
                 let clock = DotClock(zone: zone)
                 switch command {
+                case .browser:
+                    DotRoute.shared.request = .browser
                 case .invalid(let reason): throw APIError(reason)
                 case .sms(let number, let body):
                     composeSMS(number: number, body: body)

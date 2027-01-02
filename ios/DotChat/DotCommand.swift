@@ -7,6 +7,7 @@ enum DotCommand: Sendable {
     case sms(String, String)
     case shortcut(String)
     case push(Bool)
+    case browser
     case invalid(String)
 
     static func parse(_ text: String, name: String, zone: TimeZone, now: Date = .now) -> DotCommand? {
@@ -23,6 +24,9 @@ enum DotCommand: Sendable {
         let request = line.replacing(#/[。！!. ]+$/#, with: "")
         guard request.firstMatch(of: #/[吗呢么]$|怎么|如何|能不能|可不可以|是不是|好不好|可否|会不会|什么意思|为什么|别执行|不要执行|取消执行/#) == nil else { return nil }
 
+        if request.wholeMatch(of: #/(?:打开|查看|看看)(?:网站浏览器|浏览器|浏览记录|网页记录|浏览历史|浏览器记录)/#) != nil {
+            return .browser
+        }
         if let m = request.wholeMatch(of: #/(打开|开启|启用|关闭|停用)(?:消息)?回复(?:推送|通知|推送通知)/#) {
             return .push(m.1 != "关闭" && m.1 != "停用")
         }

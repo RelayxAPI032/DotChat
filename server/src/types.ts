@@ -12,11 +12,14 @@ export interface RunInput {
  id:string; threadId?:string; cwd:string; mode:Mode; model?:string; effort?:string;
  prompt:string; images:string[]; instructions?:string;
  connector?:Pick<Connector,"id"|"name">;
+ finalOnly?:boolean;
+ pageSummary?:boolean;
 }
 export type EngineEvent =
  | {type:'thread';threadId:string}
  | {type:'delta'|'diff'|'tool';text:string}
  | {type:'approval';id:string;text:string}
+ | {type:'visit';url:string;title?:string;excerpt?:string}
  | {type:'usage';text:string};
 export interface CodexEngine {
  title?(input:TitleInput, signal:AbortSignal):Promise<string>;

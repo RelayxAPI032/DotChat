@@ -27,6 +27,7 @@ private struct CatalogEntry: Identifiable {
         Self(id: "files", title: "服务器文件", subtitle: "查看项目文件并添加到对话", symbol: "server.rack", color: .indigo),
         Self(id: "projects", title: "选择项目", subtitle: "在指定工作区中打开对话", symbol: "folder.fill", color: .orange),
         Self(id: "tasks", title: "定时任务", subtitle: "安排服务器按时执行的任务", symbol: "clock.fill", color: .blue),
+        Self(id: "browser", title: "浏览器", subtitle: "打开网页、查看记录、管理网站账号", symbol: "safari.fill", color: .blue),
         Self(id: "reminders", title: "iPhone 提醒", subtitle: "在本机设置和管理提醒", symbol: "bell.fill", color: .orange),
         Self(id: "phone", title: "iPhone 操作", subtitle: "查看闹钟、短信和快捷指令", symbol: "iphone", color: .mint)
     ]
@@ -51,7 +52,7 @@ struct PluginCatalog: View {
     let menu: () -> Void
     let use: (String) -> Void
     static let key = "dotchat.plugins.installed"
-    static let defaults = "images,search,thinking,files,projects"
+    static let defaults = "images,search,thinking,files,projects,browser"
     static func installed(_ id: String) -> Bool {
         let selection = UserDefaults.standard.string(forKey: key) ?? defaults
         return selection.split(separator: ",").contains(Substring(id))
@@ -99,7 +100,7 @@ struct PluginCatalog: View {
         case .all: filtered
         case .installed: filtered.filter { isInstalled($0) }
         case .popular: filtered.filter { $0.app != nil || ["images","search","thinking","files","projects"].contains($0.id) }
-        case .featured: filtered.filter { ["tasks","reminders","phone"].contains($0.id) }
+        case .featured: filtered.filter { ["tasks","browser","reminders","phone"].contains($0.id) }
         }
     }
 

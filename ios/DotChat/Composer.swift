@@ -403,6 +403,9 @@ struct Composer: View {
                     focus.wrappedValue = true
                 }
             }
+            if installed.contains("browser") {
+                plugin("浏览器", "safari.fill", tint: .blue) { focus.wrappedValue = false; showExtra("browser") }
+            }
             if installed.contains("tasks") {
                 plugin("定时任务", "clock.fill", tint: .blue) { focus.wrappedValue = false; showExtra("tasks") }
             }

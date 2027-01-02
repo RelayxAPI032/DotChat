@@ -16,6 +16,7 @@ export interface Message {
   projectFiles?:{index:number;projectId:string;path:string}[];
   id:string; role:string; text:string; created:number; tools:string[]; diff:string; usage:string;
   proposal?:string; model?:string; approvals:{id:string;text:string}[]; files:string[];
+  browser?:{visitId:string;count:number};
 }
 export function chat(id:string, title:string):Chat {
   return {id,title,projectId:'',pinned:false,archived:false,updated:Date.now(),status:'idle',mode:'read-only',model:'',effort:''};
@@ -34,6 +35,7 @@ export class Database {
       CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, header TEXT NOT NULL, thread TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, chat TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, content TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS by_chat ON messages(chat,seq);
+      CREATE TABLE IF NOT EXISTS dot_context(id INTEGER PRIMARY KEY CHECK (id=1), start_after INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,chat TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS request_uuid ON requests(id COLLATE NOCASE);
       CREATE INDEX IF NOT EXISTS message_uuid ON messages(id COLLATE NOCASE);
@@ -97,6 +99,16 @@ export class Database {
   thread(id:string) { return this.db.prepare('SELECT thread FROM chats WHERE id=?').get(id)?.thread as string|undefined|null; }
   findThread(thread:string) { return this.db.prepare('SELECT id FROM chats WHERE thread=?').get(thread)?.id as string|undefined; }
   link(id:string,thread:string|null) { this.db.prepare('UPDATE chats SET thread=? WHERE id=?').run(thread,id); }
+  resetDotContext() {
+    this.transaction(()=>{
+      this.link('dots',null);
+      this.db.prepare("INSERT OR REPLACE INTO dot_context(id,start_after) SELECT 1,coalesce(max(seq),0) FROM messages WHERE chat='dots'").run();
+    });
+  }
+  dotContext():Message[] {
+    const rows=this.db.prepare("SELECT content FROM messages WHERE chat='dots' AND seq>coalesce((SELECT start_after FROM dot_context WHERE id=1),0) ORDER BY seq DESC LIMIT 50").all();
+    return rows.reverse().map(row=>JSON.parse(String(row.content)) as Message);
+  }
   // Keep the original two-column requests table for rollback. A missing receipt
   // is a legacy acceptance. An explicit NULL fingerprint is a pre-send stop.
   receipt(request:string) {

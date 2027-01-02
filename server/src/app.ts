@@ -14,6 +14,7 @@ import {fileRoutes,type Project} from './files.js';
 import {libraryRoutes} from './library.js';
 import {Titles} from './titles.js';
 import {Turns,idSchema,fail,attachmentSchema,attachedMessage} from './turns.js';
+import {planSchema} from './browserRules.js';
 import type {CodexEngine} from './types.js';
 import {effortFallback,picker} from './models.js';
 
@@ -66,6 +67,17 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   const turns=new Turns(dir,db,engine,projects,push,notify);
   const titles=new Titles(turns);
   turns.titleNewChat=id=>titles.add(id);
+  turns.browser.routes(app,()=>{
+    if(turns.busy('dots'))fail(409,'请先结束当前对话再清空记录。');
+    const dot=db.get('dots')!;
+    db.transaction(()=>{
+      turns.browser.history.clear();
+      db.db.prepare("UPDATE messages SET content=json_remove(content,'$.browser') WHERE chat='dots' AND json_type(content,'$.browser') IS NOT NULL").run();
+      dot.historyRevision=(dot.historyRevision??0)+1;
+      db.save(dot);
+    });
+    push({type:'browserCleared',chatId:'dots',historyRevision:dot.historyRevision});
+  },id=>turns.dots.pauseAccount(id));
   const heartbeat=setInterval(()=>{
     for(const [client,bearer] of clients){
       if(!auth.valid(bearer))client.close(1008);
@@ -108,7 +120,17 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   app.get('/messages',async req=>{
     const {id,before}=z.object({id:idSchema,before:z.string().optional()}).parse(req.query);
     turns.active.get(id)?.flush();
-    return {...db.page(id,before),seq,historyRevision:id==='dots' ? db.get(id)?.historyRevision??0 : undefined};
+    const page=db.page(id,before);
+    if(id==='dots') {
+      const references=turns.browser.history.references();
+      for(const row of page.messages){
+        row.tools=[];
+        row.diff='';
+        row.usage='';
+        row.browser=references.get(row.id);
+      }
+    }
+    return {...page,seq,historyRevision:id==='dots' ? db.get(id)?.historyRevision??0 : undefined};
   });
   app.post('/dots/message/delete',async req=>{
     const {messageId}=z.strictObject({messageId:z.uuid()}).parse(req.body);
@@ -157,6 +179,11 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
     } finally { await handle.close(); }
   });
   app.post('/send',async req=>{await turns.submit(req.body);return ok});
+  app.post('/dots/browser/run',{bodyLimit:8192},async req=>{
+    const {requestId,plan}=z.strictObject({requestId:z.uuid(),plan:planSchema}).parse(req.body);
+    await turns.submitBrowser(requestId,plan);
+    return ok;
+  });
   // Two independent 12 MiB allowances expand to 32 MiB of base64 plus JSON.
   app.post('/image-message',{bodyLimit:34*1024*1024},async req=>{
     const s=imageMessageSchema.parse(req.body);
@@ -229,10 +256,10 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   app.post('/steer',async req=>{
     const {id,text,messageId}=z.object({id:idSchema,text:z.string().trim().min(1).max(4000),messageId:z.uuid()}).parse(req.body);
     const active=turns.active.get(id);
-    if(!active||active.m.id!==messageId||active.c.status!=='running')fail(409,'任务已变化，请检查当前进度');
+    if(!active||active.browser||active.m.id!==messageId||active.c.status!=='running')fail(409,'任务已变化或不支持追加指令');
     try{await engine.steer(active.runId,text)}
     catch{fail(409,'暂时无法追加指令，请检查任务进度和 Codex 版本')}
-    active.m.tools=[...active.m.tools.slice(-39),'已追加指令\n'+text];
+    if(id!=='dots')active.m.tools=[...active.m.tools.slice(-39),'已追加指令\n'+text];
     if(db.get(id))turns.snapshot(active);
     return ok;
   });
@@ -294,7 +321,7 @@ export async function createApp(dataDir:string,engine:CodexEngine,config:unknown
   });
   turns.dots.routes(app,()=>{
     if(turns.busy('dots')) fail(409,'请等待 Dots 本轮对话结束');
-    db.link('dots',null);
+    db.resetDotContext();
   },name=>{
     const c=turns.active.get('dots')?.c??db.get('dots')!;
     c.title=name;

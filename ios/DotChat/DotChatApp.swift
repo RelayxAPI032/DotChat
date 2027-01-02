@@ -147,7 +147,7 @@ import UserNotifications
 }
 
 enum Panel: String, Identifiable {
-    case pair, settings, files, dots, reminders, phone, projects, history
+    case pair, settings, files, dots, reminders, phone, projects, history, browser
     var id: String { rawValue }
 }
 
@@ -196,6 +196,7 @@ private struct Home: View {
         reveal(false)
         if target == .settings { chooseTab(.account); return }
         if restoring { deferredPanel = target; return }
+        if target == .browser { chooseTab(.assistant) }
         panel = unpaired && target != .reminders && target != .phone ? .pair : target
     }
 
@@ -261,6 +262,7 @@ private struct Home: View {
 
     private func showExtra(_ id: String) {
         switch id {
+        case "browser": show(.browser)
         case "tasks": navigate(.tasks)
         case "reminders": show(.reminders)
         case "phone": show(.phone)
@@ -270,6 +272,7 @@ private struct Home: View {
 
     private func activatePlugin(_ id: String) {
         switch id {
+        case "browser": leavePage(.panel(.browser))
         case "pair": leavePage(.panel(.pair))
         case "images": leavePage(.page(.images))
         case "tasks": leavePage(.page(.tasks))
@@ -413,6 +416,7 @@ private struct Home: View {
                     Spacer()
                     Menu {
                         Button("Dot 设置", systemImage: "slider.horizontal.3") { show(.dots) }
+                        Button("浏览器", systemImage: "safari") { show(.browser) }
                         Button("iPhone 提醒", systemImage: "bell") { show(.reminders) }
                         Button("iPhone 操作", systemImage: "iphone") { show(.phone) }
                         Divider()
@@ -547,6 +551,7 @@ private struct Home: View {
             }
             case .reminders: DotReminders(zone: store.dotTimeZone)
             case .phone: PhoneActions(store: store)
+            case .browser: DotBrowserSheet(api: store.api, zone: store.dotTimeZone, store: store)
             case .history: ImportList(store:store)
             case .projects: projectOptions
             case .settings: EmptyView()
@@ -602,6 +607,16 @@ private struct Home: View {
                     Message(id:"dotReply",role:"assistant",text:"好呀，我们把这周最重要的三件事排在前面。\n\n| 时间 | 计划 | 预计用时 |\n| --- | --- | ---: |\n| 周一上午 | 整理项目资料 | 45 分钟 |\n| 周三下午 | 跟进团队反馈 | 30 分钟 |\n| 周五下午 | 回顾本周进展 | 20 分钟 |\n\n周末先留空，给自己一点休息的时间。",created:now)
                 ]
             }
+            if CommandLine.arguments.contains("-previewBrowser") || CommandLine.arguments.contains("-previewBrowserHistory") {
+                chooseTab(.assistant)
+                let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+                store.messages = [
+                    Message(id:"sample-ask", role:"user", text:"帮我看看今天的活动有没有更新。", created:now-12_000),
+                    Message(id:"sample-browser", role:"assistant", text:"今天新增了两场活动，周末的摄影展已经开放预约。", created:now,
+                            tools:["模拟器里的工具记录不应展示"], browser:BrowserReference(visitId:"sample-visit", count:2))
+                ]
+                if CommandLine.arguments.contains("-previewBrowserHistory") { panel = .browser }
+            }
             if CommandLine.arguments.contains("-previewWaiting") {
                 store.current.status = "running"
                 store.messages = [Message(id:"pending",role:"user",text:"你好",created:0)]
@@ -647,7 +662,11 @@ private struct Home: View {
         DotRoute.shared.request = nil
         open = false
         chooseTab(.assistant)
-        panel = destination == .phone ? .phone : nil
+        switch destination {
+        case .phone: panel = .phone
+        case .browser: show(.browser)
+        case .chat: panel = nil
+        }
     }
 
     private func conversation(_ assistant: Bool) -> some View {
