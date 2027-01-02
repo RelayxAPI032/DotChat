@@ -151,11 +151,13 @@ struct DraftStatus: Equatable, Sendable {
     // The editor and the navigation hierarchy need the last role, never the
     // changing text of a streamed answer.
     private(set) var lastMessageRole: String?
+    private(set) var hasMessages = false
     private(set) var submission = 0
     var messages: [Message] = [] {
         didSet {
             let role = messages.last?.role
             if role != lastMessageRole { lastMessageRole = role }
+            if hasMessages != (role != nil) { hasMessages = role != nil }
         }
     }
     #if DEBUG && targetEnvironment(simulator)
@@ -201,9 +203,8 @@ struct DraftStatus: Equatable, Sendable {
     @ObservationIgnored private var downloadReferences: [String: [Attachment]] = [:]
     @ObservationIgnored private var imageUploads: [String: (chatID: String, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var imageDrafts = Set<String>()
-    var activeImage: ImageTurn? {
-        imageTurns[current.id]?.last(where: \.generating)
-    }
+    func activeImage(in chatID: String) -> ImageTurn? { imageTurns[chatID]?.last(where: \.generating) }
+    var activeImage: ImageTurn? { activeImage(in: current.id) }
     var generatingImage: Bool { activeImage != nil }
     var localImageChats: [Chat] {
         imageTurns.compactMap { id, turns -> Chat? in
@@ -299,6 +300,7 @@ struct DraftStatus: Equatable, Sendable {
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var saveDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var attempts: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var awaitingEcho: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var stops: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private var lastPath: String?
@@ -310,6 +312,7 @@ struct DraftStatus: Equatable, Sendable {
     private var revoked = false
     var connectionIssue: String?
     var deliveryFailure: String? { delivery.pending[current.id]?.failure }
+    var savedDraftCount: Int { delivery.drafts.count }
     var savedDrafts: [Chat] {
         delivery.drafts.values.sorted { $0.modified > $1.modified }.map { item in
             var c = item.chat
@@ -748,11 +751,11 @@ struct DraftStatus: Equatable, Sendable {
                 let seq = state.seq ?? stateFloor
                 if !online || seq >= stateFloor {
                     stateFloor = seq
-                    projects = state.projects
+                    if projects != state.projects { projects = state.projects }
                     if let c = state.chats.first(where:{ $0.id == current.id }) { updateCurrent(c) }
                     else if (current.updated > 0 || current.busy), delivery.pending[current.id] == nil,
                             current.id != "dots", imageTurns[current.id] == nil { openFreshChat() }
-                    chats = state.chats
+                    if chats != state.chats { chats = state.chats }
                 }
                 if current.id == "dots" || chats.contains(where:{ $0.id == current.id }) || current.busy {
                     try await refresh()
@@ -793,6 +796,8 @@ struct DraftStatus: Equatable, Sendable {
         syncTask = nil
         for task in attempts.values { task.cancel() }
         attempts.removeAll()
+        for task in awaitingEcho.values { task.cancel() }
+        awaitingEcho.removeAll()
         for task in stops.values { task.cancel() }
         stops.removeAll()
         flushDeltas()
@@ -863,7 +868,7 @@ struct DraftStatus: Equatable, Sendable {
             }
         }
         if delivery.pending[chat.id] != nil { updated.status = "running" }
-        current = updated
+        if current != updated { current = updated }
     }
     func clearBrowserReferences() {
         if current.id == "dots" {
@@ -1273,13 +1278,18 @@ struct DraftStatus: Equatable, Sendable {
     }
 
     private func delivered(_ requestID:String, in id:String) {
-        guard delivery.pending[id]?.body.requestId == requestID else { return }
-        delivery.pending[id] = nil
-        attempts.removeValue(forKey:id)?.cancel()
-        if current.id == id, let c = chats.first(where:{ $0.id == id }) {
+        let echo = awaitingEcho.removeValue(forKey: requestID)
+        echo?.cancel()
+        if delivery.pending[id]?.body.requestId == requestID {
+            delivery.pending[id] = nil
+            attempts.removeValue(forKey:id)?.cancel()
+            saveSoon(immediate:true)
+        } else if echo == nil || delivery.pending[id] != nil { return }
+        // An instant Dot command can publish its completed header before the
+        // HTTPS acceptance, with no second header after the echoed user row.
+        if current.id == id, let c = chats.first(where:{ $0.id == id }), current.status != c.status {
             current.status = c.status
         }
-        saveSoon(immediate:true)
     }
 
     // A page can be older than the local result. Keep each pair until that
@@ -1420,8 +1430,8 @@ struct DraftStatus: Equatable, Sendable {
         imageTurns[id]?[index].downloadFailure = failure
     }
 
-    func downloadError(for messageID: String) -> String? {
-        imageTurns[current.id]?.first { $0.assistant.id == messageID }?.downloadFailure?.error.message
+    func downloadError(for messageID: String, in chatID: String? = nil) -> String? {
+        imageTurns[chatID ?? current.id]?.first { $0.assistant.id == messageID }?.downloadFailure?.error.message
     }
 
     func resumeDownload(_ messageID: String, restorePrompt: Bool) {
@@ -1594,6 +1604,26 @@ struct DraftStatus: Equatable, Sendable {
             submit(id)
         }
     }
+
+    // On a healthy connection /send often beats the matching WebSocket row
+    // by a few milliseconds. Do not download the preceding long reply and
+    // its entire patch again while the outgoing bubble is being laid out.
+    // A replay has no echo, so keep the HTTPS recovery path independent.
+    private func reconcileAcceptance(_ body: Outgoing) {
+        if !online || (current.id == body.id && loading) {
+            if body.id == "dots" { supersedeDotRead() }
+            synchronize()
+            return
+        }
+        let request = body.requestId
+        awaitingEcho[request] = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.awaitingEcho[request] = nil
+            self.synchronize()
+        }
+    }
+
     private func submit(_ id:String) {
         guard attempts[id] == nil, let item = delivery.pending[id], running, restored, !revoked else { return }
         let body = item.body
@@ -1632,8 +1662,7 @@ struct DraftStatus: Equatable, Sendable {
                         header.status = "running"
                         chats.insert(header,at:0)
                     }
-                    if id == "dots" { supersedeDotRead() }
-                    synchronize()
+                    reconcileAcceptance(body)
                     return
                 } catch {
                     guard !Task.isCancelled, delivery.pending[id]?.body.requestId == body.requestId else { return }

@@ -111,16 +111,15 @@ private struct MessageHistory: View {
                 }
             }
         }
-        .onChange(of: store.submission) {
+        .onChange(of: Tail(submission: store.submission, id: store.messages.last?.id)) { old, new in
             // A fast response can replace the outgoing row as the last ID in
-            // this same frame. Follow the local send even in that case.
-            pinLatest()
-        }
-        .onChange(of: store.messages.last?.id) { _, id in
-            if id != nil, !scrolling, !browsingHistory { pinLatest() }
+            // this same frame. Issue at most one position change per layout.
+            if old.submission != new.submission || (new.id != nil && !scrolling && !browsingHistory) {
+                pinLatest()
+            }
         }
         .overlay {
-            if store.lastMessageRole == nil, store.loading, !store.current.busy {
+            if !store.hasMessages, store.loading, !store.current.busy {
                 ProgressView("正在载入消息").font(.subheadline).foregroundStyle(.secondary)
             }
         }
@@ -131,6 +130,11 @@ private struct MessageHistory: View {
                     .controlSize(.large).padding(.bottom,8)
             }
         }
+    }
+
+    private struct Tail: Equatable {
+        let submission: Int
+        let id: String?
     }
 
     private var correctionID: String? {
@@ -162,14 +166,17 @@ private struct MessageHistory: View {
         // Use one snapshot for lazy row creation, including when older messages
         // are prepended. The message ID stays stable as its offset changes.
         let rows = store.messages
+        let streaming = store.presentingReply && store.deliveryFailure == nil
         return ForEach(rows.enumerated(), id: \.element.id) { index, message in
             let previous = index > 0 ? rows[index - 1] : nil
             let next = index + 1 < rows.count ? rows[index + 1] : nil
             let paired = previous?.role == "user" && (message.replyTo == nil || message.replyTo == previous?.id)
             let pairsWithNext = next?.replyTo == nil || next?.replyTo == message.id
-            TranscriptRow(store: store, message: message, previousTime: previous?.created,
+            // A completed row stays identical when a follow-up is appended.
+            TranscriptRow(store: store, chatID: chatID, message: message, previousTime: previous?.created,
                           request: paired ? previous : nil,
-                          followedByImage: message.role == "user" && pairsWithNext && isImageReply(next), isLast: next == nil) { selection in
+                          followedByImage: message.role == "user" && pairsWithNext && isImageReply(next),
+                          streaming: next == nil && message.role == "assistant" && streaming) { selection in
                 gallery = selection
                 systemInteraction = true
             }
@@ -198,7 +205,7 @@ private struct MessageHistory: View {
     }
 
     private func imageInsertion(for message: Message) -> AnyTransition {
-        guard !reduceMotion, let turn = store.activeImage,
+        guard !reduceMotion, let turn = store.activeImage(in: chatID),
               message.id == turn.user.id || message.id == turn.assistant.id else { return .identity }
         let offset = AnyTransition.offset(x: message.role == "user" ? 10 : 0, y: 12)
         return .asymmetric(insertion: offset.combined(with: .opacity), removal: .identity)
@@ -323,16 +330,18 @@ private struct DotTimeLabel: View {
 
 private struct TranscriptRow: View, Equatable {
     let store: Store
+    let chatID: String
     let message: Message
     let previousTime: Int64?
     let request: Message?
     let followedByImage: Bool
-    let isLast: Bool
+    let streaming: Bool
     let onOpenPhoto: (PhotoSelection) -> Void
     // The photo action writes to the same gallery state for this chat's lifetime.
     // Only the changed row and its immediate neighbours need a new body.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.store === rhs.store && lhs.isLast == rhs.isLast && lhs.previousTime == rhs.previousTime &&
+        lhs.store === rhs.store && lhs.chatID == rhs.chatID && lhs.streaming == rhs.streaming &&
+            lhs.previousTime == rhs.previousTime &&
             lhs.followedByImage == rhs.followedByImage && lhs.message == rhs.message && lhs.request == rhs.request
     }
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -345,10 +354,9 @@ private struct TranscriptRow: View, Equatable {
     @State private var showingReminder = false
     @State private var selecting = false
 
-    private var dot: Bool { store.current.id == "dots" }
-    private var streaming: Bool { isLast && store.presentingReply && store.deliveryFailure == nil }
+    private var dot: Bool { chatID == "dots" }
     private var visibleText: String {
-        isLast && store.flow.activeID == message.id ? store.flow.visible : message.text
+        streaming && store.flow.activeID == message.id ? store.flow.visible : message.text
     }
 
     private var clock: DotClock { DotClock(zone: store.dotTimeZone) }
@@ -410,11 +418,11 @@ private struct TranscriptRow: View, Equatable {
     }
 
     private var imagePrompt: Bool {
-        followedByImage || store.activeImage?.user.id == message.id
+        followedByImage || store.activeImage(in: chatID)?.user.id == message.id
     }
 
     private var outgoing: some View {
-        let photos = PhotoSource.sent(message, chat: store.current.id)
+        let photos = PhotoSource.sent(message, chat: chatID)
         let indices = Set(photos.map { $0.media.index })
         let other = message.files.indices.filter { !indices.contains($0) }
         return VStack(alignment: .trailing, spacing: 6) {
@@ -489,10 +497,10 @@ private struct TranscriptRow: View, Equatable {
     }
 
     @ViewBuilder private var reply: some View {
-        let photos = PhotoSource.sent(message, chat: store.current.id)
-        if let active = store.activeImage, active.assistant.id == message.id {
+        let photos = PhotoSource.sent(message, chat: chatID)
+        if let active = store.activeImage(in: chatID), active.assistant.id == message.id {
             ImageGenProgressCard(started: active.started, size: active.size, complete: false)
-        } else if let failure = store.downloadError(for: message.id) {
+        } else if let failure = store.downloadError(for: message.id, in: chatID) {
             VStack(alignment: .leading, spacing: 10) {
                 Label(failure, systemImage: "exclamationmark.triangle").font(.callout)
                 ViewThatFits(in: .horizontal) {
@@ -527,7 +535,7 @@ private struct TranscriptRow: View, Equatable {
                     DotBubbles(text:visibleText, streaming:streaming)
                         .contextMenu {
                             Button("复制",systemImage:"doc.on.doc") { UIPasteboard.general.string = visibleText }
-                            ShareLink(item:visibleText)
+                            ShareLink(item: visibleText, preview: SharePreview("完整回复"))
                             if let request, !request.text.isEmpty {
                                 Button("重试",systemImage:"arrow.clockwise") { prepare(request,send:true) }
                                     .disabled(!store.readyForInput)

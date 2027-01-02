@@ -3,8 +3,8 @@ import SwiftUI
 import UIKit
 
 private extension View {
-    @ViewBuilder func selectableOutsideDot(_ dot: Bool) -> some View {
-        if dot { self } else { self.textSelection(.enabled) }
+    @ViewBuilder func selectableWhenSettled(_ enabled: Bool) -> some View {
+        if enabled { self.textSelection(.enabled) } else { self }
     }
 }
 
@@ -39,6 +39,7 @@ private struct MessageExcerpt: View {
     let text: String
     let markdown: Bool
     let streaming: Bool
+    var selectable = false
     @State private var opened: Snapshot?
 
     // Hold the reader still while the live message keeps growing underneath.
@@ -51,12 +52,14 @@ private struct MessageExcerpt: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: String(text.prefix(480))).lineLimit(16)
+                .selectableWhenSettled(selectable && !streaming)
             // Cut dense logs from the beginning of the tail, even when the
             // text system truncates a multiline paragraph at its last line.
             let tail = text.suffix(192).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
                 .suffix(8).joined(separator: "\n")
             Text(verbatim: "…" + tail)
                 .lineLimit(10).truncationMode(.head)
+                .selectableWhenSettled(selectable && !streaming)
             Button {
                 opened = Snapshot(text: text, streaming: streaming)
             } label: {
@@ -132,18 +135,17 @@ struct RichText: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if LongMessagePreview.isLong(text) {
-                bubble { MessageExcerpt(text: text, markdown: true, streaming: streaming) }
+                bubble { MessageExcerpt(text: text, markdown: true, streaming: streaming, selectable: !dotCards) }
             } else if streaming {
                 // A presentation tick must never parse Markdown, highlight code
                 // or lay out a table. Keep the newest lines visible as it grows.
                 bubble { Text(verbatim: text).lineLimit(36).truncationMode(.head) }
             } else {
-                formatted
+                formatted.selectableWhenSettled(!dotCards)
             }
         }
         .font(.body)
         .lineSpacing(3)
-        .selectableOutsideDot(dotCards)
         .frame(maxWidth: fillWidth ? .infinity : nil, alignment: .leading)
     }
 

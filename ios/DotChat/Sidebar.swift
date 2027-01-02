@@ -44,8 +44,8 @@ struct Sidebar: View {
                     quickActions
                     localItems(store.localImageChats, title:"本机图像对话", symbol:"photo")
                     localItems(store.pendingChats, title:"待发送", symbol:"tray.and.arrow.up")
-                    if !store.savedDrafts.isEmpty {
-                        actionRow("本机草稿（\(store.savedDrafts.count)）", symbol: "doc.text") { navigate(.drafts) }
+                    if store.savedDraftCount > 0 {
+                        actionRow("本机草稿（\(store.savedDraftCount)）", symbol: "doc.text") { navigate(.drafts) }
                             .listRowInsets(EdgeInsets(top: 0, leading: 32, bottom: 0, trailing: 20))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)

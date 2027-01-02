@@ -696,7 +696,7 @@ private struct Home: View {
     private func inputBar(_ assistant: Bool) -> some View {
         VStack(alignment:.leading,spacing:0) {
             // Reserve space only on an empty page. Fading while typing never moves the composer.
-            if (assistant || store.current.updated == 0) && store.lastMessageRole == nil && !store.loading &&
+            if !store.hasMessages && !store.loading && (assistant || store.current.updated == 0) &&
                 !store.current.busy && (verticalSize != .compact || !editing) {
                 let visible = showSuggestions
                 suggestions(assistant)
@@ -722,7 +722,7 @@ private struct Home: View {
     }
 
     private var hasConversation: Bool {
-        store.lastMessageRole != nil || store.current.updated > 0 || store.current.busy
+        store.hasMessages || store.current.updated > 0 || store.current.busy
     }
 
     @ToolbarContentBuilder private var conversationToolbar: some ToolbarContent {

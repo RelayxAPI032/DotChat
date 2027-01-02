@@ -103,7 +103,11 @@ struct ResponseActions: View {
             Button { speech.toggle(message) } label: {
                 glyph(playing ? "stop.fill" : "speaker.wave.2")
             }.accessibilityLabel(playing ? "停止朗读" : "朗读")
-            ShareLink(item:message.text) { glyph("square.and.arrow.up") }.accessibilityLabel("分享回复")
+            // Give the share sheet a small title without building its preview
+            // out of a potentially multi-page answer in the scrolling row.
+            ShareLink(item: message.text, preview: SharePreview("完整回复")) {
+                glyph("square.and.arrow.up")
+            }.accessibilityLabel("分享回复")
             Menu {
                 Section {
                     Button("在新聊天中创建分支对话",systemImage:"arrow.triangle.branch") {
